@@ -26,7 +26,7 @@
 
 Actions 页面选对应 workflow → **Run workflow**：
 
-- `profile`：机型，默认 `youhua_pt1500_h10_2p5g`；`all` = 全部机型。
+- `profile`：机型，默认 `all`（全部机型）；也可下拉选单个机型。
 - `profile_custom`：自定义机型，填了覆盖下拉选择。
 - `upload_release`：是否发布到 Release（默认 `true`）。
 - `reuse_toolchain`：是否复用工具链缓存（默认 `true`）。
