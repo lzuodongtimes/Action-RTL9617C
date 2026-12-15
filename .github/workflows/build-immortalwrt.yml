@@ -10,7 +10,7 @@ on:
       profile:
         description: '机型（all=全部机型）'
         required: true
-        default: youhua_pt1500_h10_2p5g
+        default: all
         type: choice
         options:
           - youhua_pt1500_h10_2p5g
@@ -55,7 +55,7 @@ env:
   DIY_P1_SH: diy-part1.sh
   DIY_P2_SH: diy-part2.sh
   SOC: rtl9617c
-  PROFILE: ${{ github.event.inputs.profile_custom || github.event.inputs.profile || 'youhua_pt1500_h10_2p5g' }}
+  PROFILE: ${{ github.event.inputs.profile_custom || github.event.inputs.profile || 'all' }}
   UPLOAD_BIN_DIR: false
   UPLOAD_FIRMWARE: true
   UPLOAD_RELEASE: ${{ github.event.inputs.upload_release || 'true' }}
@@ -102,7 +102,7 @@ jobs:
       working-directory: /workdir
       run: |
         df -hT $PWD
-        # 每次全新 clone 上游最新提交，不沿用旧源码缓存
+        # 每次全新 clone 上游最新提交，不引用旧缓存里的源码
         git clone --single-branch -b "$REPO_BRANCH" "$REPO_URL" openwrt
         ln -sf /workdir/openwrt $GITHUB_WORKSPACE/openwrt
         cd openwrt
