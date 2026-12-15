@@ -55,10 +55,8 @@ env:
   SOURCE: crysister/rtl9617c-immortalwrt
   REPO_URL: https://github.com/crysister/rtl9617c-immortalwrt
   REPO_BRANCH: master
-  MIRROR_TAG: mirror-rtl9617c-immortalwrt
-  MIRROR_ASSET: immortalwrt-src.tar.gz
-  PKG_MIRROR_TAG: mirror-rtl9617c-packages
-  PKG_MIRROR_ASSET: packages-src.tar.gz
+  SRC_ASSET: immortalwrt-src.tar.gz
+  PKG_SRC_ASSET: packages-src.tar.gz
   PK_URL: https://github.com/crysister/rtl9617c-packages
   PK_BRANCH: main
   RELEASE_PREFIX: rtl9617c-immortalwrt-
@@ -115,15 +113,16 @@ jobs:
         if OW_NEW=$(fetch_head "$REPO_URL" "$REPO_BRANCH") && PK_NEW=$(fetch_head "$PK_URL" "$PK_BRANCH"); then
           echo "上游可达：主树=$OW_NEW feed=$PK_NEW"
         else
-          echo "::warning::上游不可达（含删库/网络中断），回退最后镜像快照"
+          echo "::warning::上游不可达（含删库/网络中断），回退最后固件 release 里的源码"
           SOURCE_MODE=mirror
-          # 镜像 release body 里：主树 SHA 用 upstream_sha，feed SHA 用 pk_sha
-          OW_NEW=$(gh release view --repo "$REPO" "$MIRROR_TAG" --json body --jq .body 2>/dev/null \
-            | grep -oE 'upstream_sha:[[:space:]]*[0-9a-f]{40}' | head -n1 | awk '{print $2}' || true)
-          PK_NEW=$(gh release view --repo "$REPO" "$PKG_MIRROR_TAG" --json body --jq .body 2>/dev/null \
-            | grep -oE 'pk_sha:[[:space:]]*[0-9a-f]{40}' | head -n1 | awk '{print $2}' || true)
+          # 最后固件 release body 里：主树 SHA 用 upstream_sha，feed SHA 用 pk_sha
+          LAST_FW=$(gh release list --repo "$REPO" --json tagName,createdAt \
+            --jq "[.[] | select(.tagName | startswith(\"$RELEASE_PREFIX\"))] | sort_by(.createdAt) | reverse | .[0].tagName // empty" 2>/dev/null || true)
+          FBODY=$([ -n "$LAST_FW" ] && gh release view --repo "$REPO" "$LAST_FW" --json body --jq .body 2>/dev/null || true)
+          OW_NEW=$(printf '%s\n' "$FBODY" | grep -m1 -oE 'upstream_sha:[[:space:]]*[0-9a-f]{40}' | awk '{print $2}' || true)
+          PK_NEW=$(printf '%s\n' "$FBODY" | grep -m1 -oE 'pk_sha:[[:space:]]*[0-9a-f]{40}' | awk '{print $2}' || true)
           if [ ${#OW_NEW} -ne 40 ] || [ ${#PK_NEW} -ne 40 ]; then
-            echo "上游不可达且没有可用镜像快照，冻结本轮，保留最后固件版本。"
+            echo "上游不可达且最后固件 release 里没有可用源码，冻结本轮，保留最后固件版本。"
             echo "state=frozen" >> "$GITHUB_OUTPUT"
             echo "source_mode=none" >> "$GITHUB_OUTPUT"
             echo "should_build=0" >> "$GITHUB_OUTPUT"
@@ -178,39 +177,57 @@ jobs:
 
   # 上游可达且有更新时，把主树与 packages feed 打包成镜像快照发布到 release；
   # 上游不可达（mirror 模式）时不刷新镜像，沿用最后一份快照供 build 回退使用。
-  sync-mirror:
+  prepare-source:
     needs: check
-    if: ${{ needs.check.outputs.state == 'active' && needs.check.outputs.should_build == '1' && needs.check.outputs.source_mode == 'upstream' }}
+    if: ${{ needs.check.outputs.state == 'active' && needs.check.outputs.should_build == '1' }}
     runs-on: ubuntu-24.04
     steps:
-    - name: 镜像 ImmortalWrt 主树与 packages feed
+    - name: 准备主树与 packages feed 源码快照（供编译与固件 release）
       env:
         GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        SOURCE_MODE: ${{ needs.check.outputs.source_mode }}
       run: |
         set -euo pipefail
-        rm -rf /tmp/mirror-ow /tmp/mirror-pk "$MIRROR_ASSET" "$PKG_MIRROR_ASSET"
-        # 主树（保留 .git 供 version.mk 生成版本号；解包后目录名须为 openwrt）
-        git clone --single-branch -b "$REPO_BRANCH" "$REPO_URL" /tmp/mirror-ow
-        OW_SHA=$(git -C /tmp/mirror-ow rev-parse HEAD)
-        mv /tmp/mirror-ow /tmp/openwrt
-        tar -czf "$MIRROR_ASSET" -C /tmp openwrt
-        gh release create --repo "$REPO" "$MIRROR_TAG" --title "源码镜像快照 $SOURCE" --notes "upstream_sha: $OW_SHA" || true
-        gh release upload --repo "$REPO" "$MIRROR_TAG" "$MIRROR_ASSET" --clobber
-        gh release edit --repo "$REPO" "$MIRROR_TAG" --notes "$(printf 'upstream_sha: %s\nmirrored_at: %s\nstatus: active' "$OW_SHA" "$(date -u +%Y-%m-%dT%H:%M:%SZ)")"
-        # packages feed（含 submodule，解包后目录名须为 packages）
-        git clone --single-branch -b "$PK_BRANCH" "$PK_URL" /tmp/mirror-pk
-        ( cd /tmp/mirror-pk && git submodule update --init --recursive ) || echo "::warning::packages submodule 更新失败，沿用已落地内容"
-        PK_SHA=$(git -C /tmp/mirror-pk rev-parse HEAD)
-        mv /tmp/mirror-pk /tmp/packages
-        tar -czf "$PKG_MIRROR_ASSET" -C /tmp packages
-        gh release create --repo "$REPO" "$PKG_MIRROR_TAG" --title "源码镜像快照 $PK_URL" --notes "upstream_sha: $PK_SHA" || true
-        gh release upload --repo "$REPO" "$PKG_MIRROR_TAG" "$PKG_MIRROR_ASSET" --clobber
-        gh release edit --repo "$REPO" "$PKG_MIRROR_TAG" --notes "$(printf 'upstream_sha: %s\npk_sha: %s\nmirrored_at: %s\nstatus: active' "$PK_SHA" "$PK_SHA" "$(date -u +%Y-%m-%dT%H:%M:%SZ)")"
-        rm -rf /tmp/openwrt /tmp/packages "$MIRROR_ASSET" "$PKG_MIRROR_ASSET"
-        echo "镜像已更新：主树 $OW_SHA / feed $PK_SHA"
+        mkdir -p "$RUNNER_TEMP/src"
+        if [ "$SOURCE_MODE" = "upstream" ]; then
+          rm -rf /tmp/mirror-ow /tmp/mirror-pk
+          # 主树（保留 .git 浅克隆供 version.mk 生成版本号；解包后目录名须为 openwrt）
+          git clone --single-branch -b "$REPO_BRANCH" "$REPO_URL" /tmp/mirror-ow
+          OW_SHA=$(git -C /tmp/mirror-ow rev-parse HEAD)
+          mv /tmp/mirror-ow /tmp/openwrt
+          tar -czf "$RUNNER_TEMP/src/$SRC_ASSET" -C /tmp openwrt
+          echo "主树快照: $OW_SHA"
+          # packages feed（含 submodule，解包后目录名须为 packages）
+          git clone --single-branch -b "$PK_BRANCH" "$PK_URL" /tmp/mirror-pk
+          ( cd /tmp/mirror-pk && git submodule update --init --recursive ) || echo "::warning::packages submodule 更新失败，沿用已落地内容"
+          PK_SHA=$(git -C /tmp/mirror-pk rev-parse HEAD)
+          mv /tmp/mirror-pk /tmp/packages
+          tar -czf "$RUNNER_TEMP/src/$PKG_SRC_ASSET" -C /tmp packages
+          echo "feed 快照: $PK_SHA"
+        else
+          # 上游不可达：从最后固件 release 取两份源码快照补编一次
+          LAST_FW=$(gh release list --repo "$REPO" --json tagName,createdAt \
+            --jq "[.[] | select(.tagName | startswith(\"$RELEASE_PREFIX\"))] | sort_by(.createdAt) | reverse | .[0].tagName // empty")
+          echo "上游不可达，复用 $LAST_FW 里的源码"
+          gh release download "$LAST_FW" --repo "$REPO" --pattern "$SRC_ASSET" --dir "$RUNNER_TEMP/src" --clobber
+          gh release download "$LAST_FW" --repo "$REPO" --pattern "$PKG_SRC_ASSET" --dir "$RUNNER_TEMP/src" --clobber
+        fi
+        test -s "$RUNNER_TEMP/src/$SRC_ASSET"
+        test -s "$RUNNER_TEMP/src/$PKG_SRC_ASSET"
+        ls -lh "$RUNNER_TEMP/src"
+        cp "$RUNNER_TEMP/src/$SRC_ASSET" "$SRC_ASSET"
+        cp "$RUNNER_TEMP/src/$PKG_SRC_ASSET" "$PKG_SRC_ASSET"
+        rm -rf /tmp/openwrt /tmp/packages
+    - uses: actions/upload-artifact@v4
+      with:
+        name: rtl-source-snapshot
+        path: |
+          immortalwrt-src.tar.gz
+          packages-src.tar.gz
+        if-no-files-found: error
 
   build:
-    needs: [check, sync-mirror]
+    needs: [check, prepare-source]
     if: ${{ needs.check.outputs.state == 'active' && needs.check.outputs.should_build == '1' }}
     runs-on: ubuntu-24.04
     steps:
@@ -224,8 +241,8 @@ jobs:
         echo "=========================================="
         echo "Source    : ${SOURCE} (${REPO_URL})"
         echo "Branch    : ${REPO_BRANCH}"
-        echo "Mirror    : ${MIRROR_TAG} / ${MIRROR_ASSET}"
-        echo "Feed mirror: ${PKG_MIRROR_TAG} / ${PKG_MIRROR_ASSET}"
+        echo "Source    : ${SRC_ASSET}"
+        echo "Feed      : ${PKG_SRC_ASSET}"
         echo "SoC       : ${SOC}"
         echo "Profile   : ${PROFILE}"
         echo "Runner    : $(lsb_release -ds 2>/dev/null || echo unknown)"
@@ -243,35 +260,23 @@ jobs:
       with:
         tz: ${{ env.TZ }}
 
-    - name: 从镜像快照解包源码与 feed
-      env:
-        GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+    - name: Download source snapshot artifact
+      uses: actions/download-artifact@v4
+      with:
+        name: rtl-source-snapshot
+        path: /workdir/src-dl
+    - name: 从源码快照解包主树与 feed
       working-directory: /workdir
       run: |
         set -euo pipefail
         df -hT $PWD
-        rm -rf openwrt packages-src "$MIRROR_ASSET" "$PKG_MIRROR_ASSET"
-        # 主树：优先用镜像快照（sync-mirror 已在上游可达时刷新；删库时沿用最后一份）；镜像不存在才 clone 兜底。
-        if gh release download --repo "$REPO" "$MIRROR_TAG" --pattern "$MIRROR_ASSET" --dir /workdir 2>/dev/null \
-           && tar -xzf "/workdir/$MIRROR_ASSET" -C /workdir; then
-          echo "✅ 主树来自镜像快照 $MIRROR_TAG"
-        else
-          echo "::warning::镜像 $MIRROR_TAG 不存在，改为从上游 clone：$REPO_URL @ $REPO_BRANCH"
-          rm -rf /workdir/openwrt "$MIRROR_ASSET"
-          git clone --single-branch -b "$REPO_BRANCH" "$REPO_URL" /workdir/openwrt
-        fi
-        [ -d /workdir/openwrt ] || { echo "::error::主树准备后缺少 openwrt/ 目录"; exit 1; }
-        # packages feed：优先镜像快照（含已落地的 submodule 工作树）；缺失则 clone + submodule update 兜底。
-        if gh release download --repo "$REPO" "$PKG_MIRROR_TAG" --pattern "$PKG_MIRROR_ASSET" --dir /workdir 2>/dev/null \
-           && tar -xzf "/workdir/$PKG_MIRROR_ASSET" -C /workdir; then
-          echo "✅ feed 来自镜像快照 $PKG_MIRROR_TAG"
-        else
-          echo "::warning::镜像 $PKG_MIRROR_TAG 不存在，改为从上游 clone packages feed（含 submodule）"
-          rm -rf /workdir/packages "$PKG_MIRROR_ASSET"
-          git clone --single-branch -b "$PK_BRANCH" "$PK_URL" /workdir/packages
-          git -C /workdir/packages submodule update --init --recursive
-        fi
-        [ -d /workdir/packages ] || { echo "::error::feed 准备后缺少 packages/ 目录"; exit 1; }
+        rm -rf openwrt packages packages-src src-dl/openwrt src-dl/packages
+        tar -xzf "src-dl/$SRC_ASSET" -C /workdir
+        tar -xzf "src-dl/$PKG_SRC_ASSET" -C /workdir
+        rm -rf src-dl
+        [ -d /workdir/openwrt ] || { echo "::error::主树快照解包后缺少 openwrt/ 目录"; exit 1; }
+        [ -d /workdir/packages ] || { echo "::error::feed 快照解包后缺少 packages/ 目录"; exit 1; }
+        echo "✅ 主树与 feed 来自源码快照 artifact"
         mv /workdir/packages /workdir/packages-src
         ln -sf /workdir/openwrt $GITHUB_WORKSPACE/openwrt
         cd openwrt
@@ -598,7 +603,13 @@ jobs:
         } > release.txt
         echo "status=success" >> "$GITHUB_OUTPUT"
 
-    - name: Upload firmware to release
+    - name: Download source snapshot for release
+      if: steps.tag.outputs.status == 'success' && !cancelled()
+      uses: actions/download-artifact@v4
+      with:
+        name: rtl-source-snapshot
+        path: src-release
+    - name: Upload firmware and source to release
       uses: softprops/action-gh-release@v2
       if: steps.tag.outputs.status == 'success' && !cancelled()
       env:
@@ -606,7 +617,10 @@ jobs:
       with:
         tag_name: ${{ steps.tag.outputs.release_tag }}
         body_path: release.txt
-        files: ${{ env.FIRMWARE }}/*
+        files: |
+          ${{ env.FIRMWARE }}/*
+          src-release/immortalwrt-src.tar.gz
+          src-release/packages-src.tar.gz
 
     - name: Remove old Releases
       if: env.UPLOAD_RELEASE == 'true' && !cancelled()
@@ -614,7 +628,7 @@ jobs:
         GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
       run: |
         gh release list --repo "$REPO" --limit 100
-        # 只清理本固件前缀的旧版本，绝不删除镜像快照（mirror-*）与固件最后版本
+        # 只清理本固件前缀的旧版本；源码已随每个固件 release 一起发布
         gh release list --repo "$REPO" --limit 100 --json tagName,createdAt \
           --jq "[.[] | select(.tagName | startswith(\"$RELEASE_PREFIX\"))] | sort_by(.createdAt) | reverse | .[3:][] | .tagName" > /tmp/old-tags.txt
         while IFS= read -r tag; do
