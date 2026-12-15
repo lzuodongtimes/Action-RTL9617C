@@ -1,0 +1,127 @@
+#
+# 上游源码巡检：每 6 小时检查一次两棵源码树与共享 feed 的最新提交，
+# 有变动就立即触发对应的编译 workflow；无变动不触发。
+#
+# 监控对象：
+#   openwrt      lyq1996/rtl9617c-openwrt            @ refactor  → build-openwrt.yml
+#   immortalwrt  crysister/rtl9617c-immortalwrt     @ master    → build-immortalwrt.yml
+#   packages     crysister/rtl9617c-packages        @ main      → 两棵树共享的 feed，变动触发两个构建
+#
+name: Update Checker
+
+on:
+  workflow_dispatch:
+  schedule:
+    # cron 用 UTC：0/6/12/18 点 = 北京时间 8/14/20/2 点，每 6 小时一次
+    - cron: 0 */6 * * *
+
+permissions:
+  contents: write   # 回写 .ci/upstream-state.json
+  actions: write    # 触发 workflow_dispatch
+
+jobs:
+  check:
+    runs-on: ubuntu-24.04
+    steps:
+    - name: Checkout
+      uses: actions/checkout@v4
+
+    - name: 读取上次记录的提交 SHA
+      id: state
+      run: |
+        python3 - <<'PY'
+        import json, os
+        p = ".ci/upstream-state.json"
+        st = json.load(open(p, encoding="utf-8")) if os.path.exists(p) else {}
+        with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as f:
+            for k in ("openwrt", "immortalwrt", "packages"):
+                f.write(f"old_{k}={st.get(k, '') or ''}\n")
+        print("上次记录:", {k: st.get(k, "") for k in ("openwrt", "immortalwrt", "packages")})
+        PY
+
+    - name: 取上游最新提交 SHA
+      id: remote
+      run: |
+        SHA_OW=$(git ls-remote https://github.com/lyq1996/rtl9617c-openwrt refs/heads/refactor | awk '{print $1}')
+        SHA_IW=$(git ls-remote https://github.com/crysister/rtl9617c-immortalwrt refs/heads/master | awk '{print $1}')
+        SHA_PK=$(git ls-remote https://github.com/crysister/rtl9617c-packages refs/heads/main | awk '{print $1}')
+        [ -n "$SHA_OW" ] && [ -n "$SHA_IW" ] && [ -n "$SHA_PK" ] || { echo "::error::ls-remote 取到空 SHA"; exit 1; }
+        echo "openwrt=$SHA_OW"     >> "$GITHUB_OUTPUT"
+        echo "immortalwrt=$SHA_IW" >> "$GITHUB_OUTPUT"
+        echo "packages=$SHA_PK"    >> "$GITHUB_OUTPUT"
+        echo "OpenWrt      refactor = $SHA_OW"
+        echo "ImmortalWrt  master   = $SHA_IW"
+        echo "Packages     main     = $SHA_PK"
+
+    - name: 比对并触发构建
+      id: dispatch
+      env:
+        OLD_OW: ${{ steps.state.outputs.old_openwrt }}
+        OLD_IW: ${{ steps.state.outputs.old_immortalwrt }}
+        OLD_PK: ${{ steps.state.outputs.old_packages }}
+        NEW_OW: ${{ steps.remote.outputs.openwrt }}
+        NEW_IW: ${{ steps.remote.outputs.immortalwrt }}
+        NEW_PK: ${{ steps.remote.outputs.packages }}
+        GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      run: |
+        set -euo pipefail
+        TRIGGER_OW=0
+        TRIGGER_IW=0
+        if [ -z "$OLD_OW" ] || [ "$OLD_OW" != "$NEW_OW" ]; then TRIGGER_OW=1; fi
+        if [ -z "$OLD_IW" ] || [ "$OLD_IW" != "$NEW_IW" ]; then TRIGGER_IW=1; fi
+        # 共享 feed 变动：两棵树都要重编
+        if [ -z "$OLD_PK" ] || [ "$OLD_PK" != "$NEW_PK" ]; then TRIGGER_OW=1; TRIGGER_IW=1; fi
+
+        if [ "$TRIGGER_OW" = 1 ]; then
+          echo "→ 触发 build-openwrt.yml"
+          gh workflow run build-openwrt.yml
+        else
+          echo "OpenWrt 无变化，跳过"
+        fi
+        if [ "$TRIGGER_IW" = 1 ]; then
+          echo "→ 触发 build-immortalwrt.yml"
+          gh workflow run build-immortalwrt.yml
+        else
+          echo "ImmortalWrt 无变化，跳过"
+        fi
+
+        echo "trigger_openwrt=$TRIGGER_OW"     >> "$GITHUB_OUTPUT"
+        echo "trigger_immortalwrt=$TRIGGER_IW" >> "$GITHUB_OUTPUT"
+
+        {
+          echo "## 上游巡检结果"
+          echo ""
+          echo "| 源码 | 分支 | 上次 SHA | 最新 SHA | 动作 |"
+          echo "| --- | --- | --- | --- | --- |"
+          echo "| lyq1996/rtl9617c-openwrt | refactor | \`${OLD_OW:-（无记录）}\` | \`${NEW_OW}\` | $([ "$TRIGGER_OW" = 1 ] && echo 触发编译 || echo 无变化) |"
+          echo "| crysister/rtl9617c-immortalwrt | master | \`${OLD_IW:-（无记录）}\` | \`${NEW_IW}\` | $([ "$TRIGGER_IW" = 1 ] && echo 触发编译 || echo 无变化) |"
+          echo "| crysister/rtl9617c-packages | main | \`${OLD_PK:-（无记录）}\` | \`${NEW_PK}\` | feed 共享，变更并入两棵树 |"
+        } >> "$GITHUB_STEP_SUMMARY"
+
+    - name: 回写最新 SHA 到状态文件
+      env:
+        NEW_OW: ${{ steps.remote.outputs.openwrt }}
+        NEW_IW: ${{ steps.remote.outputs.immortalwrt }}
+        NEW_PK: ${{ steps.remote.outputs.packages }}
+      run: |
+        python3 - <<'PY'
+        import json, os
+        p = ".ci/upstream-state.json"
+        st = json.load(open(p, encoding="utf-8")) if os.path.exists(p) else {}
+        st["openwrt"] = os.environ["NEW_OW"]
+        st["immortalwrt"] = os.environ["NEW_IW"]
+        st["packages"] = os.environ["NEW_PK"]
+        st["note"] = "巡检状态文件：记录上次已触发构建的上游提交 SHA。"
+        json.dump(st, open(p, "w", encoding="utf-8"), ensure_ascii=False, indent=2)
+        open(p, "a", encoding="utf-8").write("\n")
+        print("✅ 状态文件已更新")
+        PY
+        git config user.name  "github-actions[bot]"
+        git config user.email "github-actions[bot]@users.noreply.github.com"
+        git add .ci/upstream-state.json
+        if git diff --cached --quiet; then
+          echo "状态无变化，无需提交"
+        else
+          git commit -m "chore(checker): update upstream SHAs"
+          git push
+        fi
