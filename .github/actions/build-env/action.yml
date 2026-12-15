@@ -1,0 +1,65 @@
+#
+# 编译环境准备（composite action）
+# 两个编译 workflow 共用，避免 apt 依赖列表两处各写一份、将来改漏一处。
+#
+name: 编译环境准备
+description: 安装 RTL9617C 编译依赖、设置时区、准备 /workdir
+inputs:
+  tz:
+    description: 时区
+    required: false
+    default: Asia/Shanghai
+runs:
+  using: composite
+  steps:
+    - name: 安装依赖并准备目录
+      shell: bash
+      env:
+        DEBIAN_FRONTEND: noninteractive
+        TARGET_TZ: ${{ inputs.tz }}
+      run: |
+        set -e
+        # 24.04 主源在 /etc/apt/sources.list.d/ubuntu.sources（deb822），清洗前必须保住
+        sudo cp -a /etc/apt/sources.list.d/ubuntu.sources /tmp/ubuntu.sources.bak
+        # 清掉第三方源与大体积预装，腾出磁盘给编译
+        sudo rm -rf /etc/apt/sources.list.d/* /usr/share/dotnet \
+          /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
+        sudo cp -a /tmp/ubuntu.sources.bak /etc/apt/sources.list.d/ubuntu.sources
+        sudo docker image prune --all --force || true
+        sudo -E apt-get -qq update
+        if ! apt-cache policy build-essential | grep -q 'Candidate: [0-9]'; then
+          echo "::error::apt 源为空（apt-cache policy build-essential 无候选版本）。"
+          echo "--- sources.list.d ---"; ls -l /etc/apt/sources.list.d/ 2>/dev/null
+          echo "--- ubuntu.sources ---";  cat /etc/apt/sources.list.d/ubuntu.sources 2>/dev/null || echo "(不存在)"
+          exit 1
+        fi
+        sudo -E apt-get -qq install -y \
+          ack antlr3 asciidoc autoconf automake autopoint binutils bison build-essential \
+          bzip2 ccache clang cmake cpio curl device-tree-compiler fastjar flex gawk gettext \
+          gcc-multilib g++-multilib git gperf haveged help2man intltool libc6-dev-i386 \
+          libelf-dev libfuse-dev libglib2.0-dev libgmp3-dev libltdl-dev libmpc-dev \
+          libmpfr-dev libncurses5-dev libncursesw5-dev libpython3-dev libreadline-dev \
+          libssl-dev libtool lld llvm lrzsz mkisofs msmtp ninja-build p7zip p7zip-full patch \
+          pkgconf python3 python3-pyelftools python3-setuptools qemu-utils rsync scons \
+          squashfs-tools subversion swig texinfo uglifyjs upx-ucl unzip vim wget xmlto \
+          xxd zlib1g-dev libgnutls28-dev libjson-c-dev libyaml-dev
+        # clang/lld/llvm：rtl9617c-wfo-firmware 从源码实时编译 Taroko MIPS32 卸载固件
+        # rustup + aarch64 musl target：rtl9617c-pon-control 的 Rust OMCI 库需要
+        export PATH="$HOME/.cargo/bin:/usr/share/rust/.cargo/bin:$PATH"
+        if ! command -v rustup >/dev/null 2>&1; then
+          echo "--- 安装 rustup 工具链 ---"
+          curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal
+          export PATH="$HOME/.cargo/bin:$PATH"
+        fi
+        rustup target add aarch64-unknown-linux-musl
+        CARGO_BIN_DIR="$(dirname "$(command -v cargo)")"
+        echo "$CARGO_BIN_DIR" >> "$GITHUB_PATH"
+        echo "✅ Rust 就绪: $(rustc --version) / $(cargo --version)"
+        echo "✅ LLVM 就绪: $(clang --version | head -1)"
+        sudo -E apt-get -qq autoremove --purge
+        sudo -E apt-get -qq clean
+        sudo timedatectl set-timezone "$TARGET_TZ"
+        sudo mkdir -p /workdir
+        sudo chown "$USER":"$GROUPS" /workdir
+        echo "✅ 编译依赖就绪，时区=$(timedatectl show -p Timezone --value)"
+        df -hT /workdir | tail -1

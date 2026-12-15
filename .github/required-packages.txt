@@ -1,0 +1,42 @@
+# 本仓库 defconfig 之后必须为 =y 的包
+#
+# 语法：
+#   每行一个包名  → defconfig 后必须是 CONFIG_PACKAGE_<name>=y
+#   !name         → 必须**不**启用（防撞车）
+#   # 开头 / 空行 → 忽略
+#
+# RTL9617C 原生 PON / PE / QoS-v2 + frpc + zerotier + homeproxy + gecoosac
+# ---------------------------------------------------------------
+# RTL9617C 原生 PON / PE 协处理器 / QoS-v2 硬件流控与 DPI
+# 注：FXS（PT1500-H10）与 rtw89/WFO（TYFZA1 等）属于单机型 DEVICE_PACKAGES，
+#     通过 PER_DEVICE_ROOTFS=y 按机型自动并入，不写进通用清单。
+rtl9617c-pon-control
+rtl9617c-pe-offload
+luci-app-rtl9617c-pon
+luci-app-rtl9617c-qos-v2
+luci-app-rtl9617c-pe
+# ---------------------------------------------------------------
+# 附加插件组合
+luci-app-frpc
+frpc
+luci-app-zerotier
+zerotier
+luci-app-homeproxy
+sing-box-tiny
+# 集客 AC：两个目录必须同时在（luci 界面 LUCI_DEPENDS 依赖 gecoosac 及其 PROVIDES）
+luci-app-gecoosac
+gecoosac
+openssl-util
+coreutils-timeout
+# 硬件转发 / 隧道 / BBR 基础链路
+kmod-nf-flow
+kmod-nft-offload
+kmod-nft-tproxy
+kmod-wireguard
+kmod-tcp-bbr
+# 防撞车：不启用 tailscale、完整版 sing-box、Airoha 平台包及与 qos-v2 互斥的 qos v1
+!tailscale
+!luci-app-tailscale-community
+!sing-box
+!luci-app-airoha-npu
+!luci-app-rtl9617c-qos
