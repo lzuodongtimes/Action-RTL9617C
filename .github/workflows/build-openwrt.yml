@@ -1,6 +1,5 @@
-#
-# RTL9617C OpenWrt 固件编译（源码：lyq1996/rtl9617c-openwrt @ refactor）
-# 编译前每次全新 clone 最新源码；编完发布到本仓库 Release。
+# RTL9617C OpenWrt 固件编译（源码镜像：lyq1996/rtl9617c-openwrt @ refactor 的快照 Release）
+# 编译前从本仓库镜像快照解包主树与 packages feed；编完发布到本仓库 Release。
 #
 name: Build OpenWrt (rtl9617c)
 
@@ -48,6 +47,10 @@ env:
   SOURCE: lyq1996/rtl9617c-openwrt
   REPO_URL: https://github.com/lyq1996/rtl9617c-openwrt
   REPO_BRANCH: refactor
+  MIRROR_TAG: mirror-rtl9617c-openwrt
+  MIRROR_ASSET: openwrt-src.tar.gz
+  PKG_MIRROR_TAG: mirror-rtl9617c-packages
+  PKG_MIRROR_ASSET: packages-src.tar.gz
   RELEASE_PREFIX: rtl9617c-openwrt-
   FEEDS_CONF: ''
   CONFIG_FILE: .config
@@ -80,6 +83,8 @@ jobs:
         echo "=========================================="
         echo "Source    : ${SOURCE} (${REPO_URL})"
         echo "Branch    : ${REPO_BRANCH}"
+        echo "Mirror    : ${MIRROR_TAG} / ${MIRROR_ASSET}"
+        echo "Feed mirror: ${PKG_MIRROR_TAG} / ${PKG_MIRROR_ASSET}"
         echo "SoC       : ${SOC}"
         echo "Profile   : ${PROFILE}"
         echo "Runner    : $(lsb_release -ds 2>/dev/null || echo unknown)"
@@ -97,15 +102,26 @@ jobs:
       with:
         tz: ${{ env.TZ }}
 
-    - name: Clone latest source code
+    - name: 从镜像快照解包源码与 feed
+      env:
+        GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
       working-directory: /workdir
       run: |
+        set -euo pipefail
         df -hT $PWD
-        # 每次全新 clone 上游最新提交，不沿用旧源码缓存
-        git clone --single-branch -b "$REPO_BRANCH" "$REPO_URL" openwrt
+        rm -rf openwrt packages-src "$MIRROR_ASSET" "$PKG_MIRROR_ASSET"
+        # 主树快照
+        gh release download "$MIRROR_TAG" --pattern "$MIRROR_ASSET" --dir /workdir
+        tar -xzf "/workdir/$MIRROR_ASSET" -C /workdir
+        [ -d /workdir/openwrt ] || { echo "::error::主树快照解包后缺少 openwrt/ 目录"; exit 1; }
+        # packages feed 快照（含已落地的 submodule 工作树）
+        gh release download "$PKG_MIRROR_TAG" --pattern "$PKG_MIRROR_ASSET" --dir /workdir
+        tar -xzf "/workdir/$PKG_MIRROR_ASSET" -C /workdir
+        [ -d /workdir/packages ] || { echo "::error::feed 快照解包后缺少 packages/ 目录"; exit 1; }
+        mv /workdir/packages /workdir/packages-src
         ln -sf /workdir/openwrt $GITHUB_WORKSPACE/openwrt
         cd openwrt
-        echo "上游提交: $(git rev-parse HEAD)"
+        echo "快照提交: $(git rev-parse HEAD)"
         git log -1 --pretty=format:'  日期: %ci%n  标题: %s%n'
 
     - name: Load custom feeds
@@ -118,11 +134,11 @@ jobs:
     - name: Update feeds
       run: |
         cd openwrt
+        # rtl9617c feed 改用本地镜像快照，不再从上游远程拉取
+        sed -i '\|^src-git rtl9617c |d' feeds.conf.default
+        echo "src-link rtl9617c /workdir/packages-src" >> feeds.conf.default
         ./scripts/feeds update -a
-        # crysister/rtl9617c-packages 以 git submodule 聚合子仓库，确保递归拉齐
-        if [ -f feeds/rtl9617c/.gitmodules ]; then
-          (cd feeds/rtl9617c && git submodule update --init --recursive)
-        fi
+        # feed 子模块已随快照落地，不再递归拉远程子模块
         if [ -x feeds/rtl9617c/apply-luci-patches.sh ]; then
           ./feeds/rtl9617c/apply-luci-patches.sh || true
         fi
@@ -212,7 +228,7 @@ jobs:
         fi
         if [ "${PROFILE}" != "all" ]; then
           grep -q "^CONFIG_TARGET_MULTI_PROFILE=y" .config || { echo "::error::MULTI_PROFILE 没生效"; exit 1; }
-          grep -q "^CONFIG_TARGET_PER_DEVICE_ROOTFS=y" .config || { echo "::error::PER_DEVICE_ROOTFS 没生效，设备包会被丢弃"; exit 1; }
+          grep -q "^CONFIG_TARGET_PER_DEVICE_ROOTFS=y" .config || { echo "::error::PER_DEVICE_ROOTFS=y 没生效，设备包会被丢弃"; exit 1; }
           if ! grep -q "^CONFIG_TARGET_DEVICE_rtl9617c_generic_DEVICE_${PROFILE}=y" .config; then
             echo "::error::设备没被选中: CONFIG_TARGET_DEVICE_rtl9617c_generic_DEVICE_${PROFILE}=y"
             grep -oE "^CONFIG_TARGET_DEVICE_rtl9617c_[A-Za-z0-9]+_DEVICE_[A-Za-z0-9_.-]+=y" .config | sed 's/^/::error::  /' || true
@@ -418,7 +434,7 @@ jobs:
         {
           echo "RTL9617C OpenWrt ${SOC} / ${PROFILE}"
           echo ""
-          echo "- 源码: ${SOURCE}@${REPO_BRANCH} (\`${UPSTREAM_SHA}\`)"
+          echo "- 源码快照: ${SOURCE}@${REPO_BRANCH} (\`${UPSTREAM_SHA}\`)"
           echo "- SoC: \`${SOC}\`"
           echo "- 机型: \`${PROFILE}\`"
           echo "- 构建: $(date +'%Y-%m-%d %H:%M:%S %Z')"
