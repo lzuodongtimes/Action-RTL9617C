@@ -19,6 +19,7 @@ permissions:
   actions: write    # 触发 workflow_dispatch
 
 env:
+  REPO: ${{ github.repository }}
   OW_URL: https://github.com/lyq1996/rtl9617c-openwrt.git
   OW_BRANCH: refactor
   OW_MIRROR_TAG: mirror-rtl9617c-openwrt
@@ -56,7 +57,7 @@ jobs:
         set -u
 
         read_last_sha() {
-          gh release view "$1" --json body --jq '.body' 2>/dev/null \
+          gh release view --repo "$REPO" "$1" --json body --jq '.body' 2>/dev/null \
             | grep -m1 '^upstream_sha:' | awk '{print $2}' || true
         }
         probe() {
@@ -146,10 +147,10 @@ jobs:
           echo "mirrored_at: $(date -Iseconds)"
           echo "status: active"
         } > "$WORK/notes.md"
-        gh release create "$OW_MIRROR_TAG" "$WORK/$OW_MIRROR_ASSET" \
+        gh release create --repo "$REPO" "$OW_MIRROR_TAG" "$WORK/$OW_MIRROR_ASSET" \
           --title "镜像快照：rtl9617c-openwrt" --notes-file "$WORK/notes.md" || true
-        gh release upload "$OW_MIRROR_TAG" "$WORK/$OW_MIRROR_ASSET" --clobber
-        gh release edit "$OW_MIRROR_TAG" --notes-file "$WORK/notes.md"
+        gh release upload --repo "$REPO" "$OW_MIRROR_TAG" "$WORK/$OW_MIRROR_ASSET" --clobber
+        gh release edit --repo "$REPO" "$OW_MIRROR_TAG" --notes-file "$WORK/notes.md"
         echo "✅ OpenWrt 快照已刷新: $SHA"
 
     - name: 冻结 OpenWrt 树快照标记
@@ -159,7 +160,7 @@ jobs:
           echo "status: frozen"
           echo "note: 上游不可达，保留最后一次快照；上游恢复后巡检会自动刷新。"
         } > /tmp/frozen-notes.md
-        gh release edit "$OW_MIRROR_TAG" --notes-file /tmp/frozen-notes.md \
+        gh release edit --repo "$REPO" "$OW_MIRROR_TAG" --notes-file /tmp/frozen-notes.md \
           || echo "快照 Release 尚不存在，跳过冻结标记"
 
     - name: 同步 ImmortalWrt 树快照
@@ -177,10 +178,10 @@ jobs:
           echo "mirrored_at: $(date -Iseconds)"
           echo "status: active"
         } > "$WORK/notes.md"
-        gh release create "$IW_MIRROR_TAG" "$WORK/$IW_MIRROR_ASSET" \
+        gh release create --repo "$REPO" "$IW_MIRROR_TAG" "$WORK/$IW_MIRROR_ASSET" \
           --title "镜像快照：rtl9617c-immortalwrt" --notes-file "$WORK/notes.md" || true
-        gh release upload "$IW_MIRROR_TAG" "$WORK/$IW_MIRROR_ASSET" --clobber
-        gh release edit "$IW_MIRROR_TAG" --notes-file "$WORK/notes.md"
+        gh release upload --repo "$REPO" "$IW_MIRROR_TAG" "$WORK/$IW_MIRROR_ASSET" --clobber
+        gh release edit --repo "$REPO" "$IW_MIRROR_TAG" --notes-file "$WORK/notes.md"
         echo "✅ ImmortalWrt 快照已刷新: $SHA"
 
     - name: 冻结 ImmortalWrt 树快照标记
@@ -190,7 +191,7 @@ jobs:
           echo "status: frozen"
           echo "note: 上游不可达，保留最后一次快照；上游恢复后巡检会自动刷新。"
         } > /tmp/frozen-notes.md
-        gh release edit "$IW_MIRROR_TAG" --notes-file /tmp/frozen-notes.md \
+        gh release edit --repo "$REPO" "$IW_MIRROR_TAG" --notes-file /tmp/frozen-notes.md \
           || echo "快照 Release 尚不存在，跳过冻结标记"
 
     - name: 同步 packages feed 快照（含 submodule）
@@ -209,10 +210,10 @@ jobs:
           echo "mirrored_at: $(date -Iseconds)"
           echo "status: active"
         } > "$WORK/notes.md"
-        gh release create "$PK_MIRROR_TAG" "$WORK/$PK_MIRROR_ASSET" \
+        gh release create --repo "$REPO" "$PK_MIRROR_TAG" "$WORK/$PK_MIRROR_ASSET" \
           --title "镜像快照：rtl9617c-packages" --notes-file "$WORK/notes.md" || true
-        gh release upload "$PK_MIRROR_TAG" "$WORK/$PK_MIRROR_ASSET" --clobber
-        gh release edit "$PK_MIRROR_TAG" --notes-file "$WORK/notes.md"
+        gh release upload --repo "$REPO" "$PK_MIRROR_TAG" "$WORK/$PK_MIRROR_ASSET" --clobber
+        gh release edit --repo "$REPO" "$PK_MIRROR_TAG" --notes-file "$WORK/notes.md"
         echo "✅ packages feed 快照已刷新: $SHA"
 
     - name: 冻结 packages feed 快照标记
@@ -222,7 +223,7 @@ jobs:
           echo "status: frozen"
           echo "note: 上游 feed 不可达，保留最后一次快照；上游恢复后巡检会自动刷新。"
         } > /tmp/frozen-notes.md
-        gh release edit "$PK_MIRROR_TAG" --notes-file /tmp/frozen-notes.md \
+        gh release edit --repo "$REPO" "$PK_MIRROR_TAG" --notes-file /tmp/frozen-notes.md \
           || echo "快照 Release 尚不存在，跳过冻结标记"
 
   dispatch:
@@ -235,13 +236,13 @@ jobs:
       run: |
         if [ "${{ needs.check.outputs.dispatch_ow }}" = "1" ]; then
           echo "→ 触发 build-openwrt.yml"
-          gh workflow run build-openwrt.yml
+          gh workflow run --repo "$REPO" build-openwrt.yml
         else
           echo "OpenWrt 无变化或已冻结，跳过"
         fi
         if [ "${{ needs.check.outputs.dispatch_iw }}" = "1" ]; then
           echo "→ 触发 build-immortalwrt.yml"
-          gh workflow run build-immortalwrt.yml
+          gh workflow run --repo "$REPO" build-immortalwrt.yml
         else
           echo "ImmortalWrt 无变化或已冻结，跳过"
         fi
