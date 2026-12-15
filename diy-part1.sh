@@ -1,0 +1,126 @@
+#!/bin/bash
+#
+# DIY script part 1（feeds update 之前运行，cwd = openwrt 根目录）
+# 拉取官方 feed 里缺界面/本体的附加插件；上游已自带时自动跳过防撞车。
+#
+set -o pipefail
+echo "=========================================="
+echo "拉取可选插件 (diy-part1.sh - RTL9617C)"
+echo "=========================================="
+
+# 修正上游 image/Makefile 里的包名拼写：conntrack-tools 并不存在，
+# 只产出 conntrack / conntrackd；PER_DEVICE_ROOTFS=y 下会让 apk 组装 rootfs 报缺包。
+IMG_MK="target/linux/rtl9617c/image/Makefile"
+if [ -f "$IMG_MK" ] && grep -qw 'conntrack-tools' "$IMG_MK"; then
+  sed -i 's/\bconntrack-tools\b/conntrack/g' "$IMG_MK"
+  echo "✅ 已修正 $IMG_MK 中的 conntrack-tools -> conntrack"
+fi
+
+PKG_DIR="package/custom"
+mkdir -p "$PKG_DIR"
+clone() {  # clone <url> <dir> [branch]
+  local url="$1" dir="$2" br="$3"
+  [ -d "$dir" ] && { echo "已存在，跳过: $dir"; return 0; }
+  echo "--- git clone $url -> $dir ---"
+  if [ -n "$br" ]; then
+    git clone --depth 1 -b "$br" "$url" "$dir" 2>&1 | tail -3
+  else
+    git clone --depth 1 "$url" "$dir" 2>&1 | tail -3
+  fi
+  [ -d "$dir" ] && { echo "✅ 克隆成功: $dir"; return 0; }
+  echo "::error::克隆失败: $url"
+  return 1
+}
+
+ADD_GECOOSAC=true
+ADD_HOMEPROXY=true
+ADD_ZEROTIER_LUCI=true
+USES_IMMORTAL_LUCI=false
+if [ -f feeds.conf.default ] && grep -qi 'immortalwrt/luci' feeds.conf.default; then
+  USES_IMMORTAL_LUCI=true
+  echo "ℹ️ 检测到上游 feeds 使用 immortalwrt/luci（自带 homeproxy / zerotier LuCI）"
+fi
+
+# homeproxy（immortalwrt/homeproxy：UI + 守护进程，依赖 sing-box-tiny）
+if [ "$ADD_HOMEPROXY" = "true" ]; then
+  if [ "$USES_IMMORTAL_LUCI" = "true" ]; then
+    echo "⏭️ 跳过 clone homeproxy（immortalwrt/luci feed 已自带）"
+  else
+    if ! clone https://github.com/immortalwrt/homeproxy "$PKG_DIR/luci-app-homeproxy" master; then
+      echo "::error::luci-app-homeproxy 拉取失败，后续 defconfig 会静默剔除该包"
+      exit 1
+    fi
+    [ -f "$PKG_DIR/luci-app-homeproxy/Makefile" ] || { echo "::error::$PKG_DIR/luci-app-homeproxy/Makefile 不存在"; exit 1; }
+    rm -rf "$PKG_DIR/luci-app-homeproxy/.git"
+    echo "✅ 已就绪: luci-app-homeproxy"
+  fi
+fi
+
+# luci-app-zerotier（官方 OpenWrt luci 无此包，从 immortalwrt/luci 稀疏拉取）
+if [ "$ADD_ZEROTIER_LUCI" = "true" ]; then
+  if [ "$USES_IMMORTAL_LUCI" = "true" ]; then
+    echo "⏭️ 跳过 clone luci-app-zerotier（immortalwrt/luci feed 已自带）"
+  else
+    ZT_TMP="$(mktemp -d)/immortal-luci"
+    if git clone --depth 1 --filter=blob:none --sparse -b master https://github.com/immortalwrt/luci "$ZT_TMP" 2>&1 | tail -3 \
+       && git -C "$ZT_TMP" sparse-checkout set applications/luci-app-zerotier \
+       && [ -f "$ZT_TMP/applications/luci-app-zerotier/Makefile" ]; then
+      rm -rf "$PKG_DIR/luci-app-zerotier"
+      cp -r "$ZT_TMP/applications/luci-app-zerotier" "$PKG_DIR/luci-app-zerotier"
+      sed -i 's|include \.\./\.\./luci\.mk|include $(TOPDIR)/feeds/luci/luci.mk|' "$PKG_DIR/luci-app-zerotier/Makefile"
+      if grep -q '\.\./\.\./luci\.mk' "$PKG_DIR/luci-app-zerotier/Makefile"; then
+        echo "::error::luci-app-zerotier Makefile 里的 ../../luci.mk 替换失败"
+        exit 1
+      fi
+      echo "✅ 已就绪: luci-app-zerotier（luci.mk 路径已修正）"
+    else
+      echo "::error::luci-app-zerotier 拉取失败"
+      rm -rf "$ZT_TMP"
+      exit 1
+    fi
+    rm -rf "$ZT_TMP"
+  fi
+fi
+
+# gecoosac（集客 AC 控制器，laipeng668 的 JS 增强版）
+if [ "$ADD_GECOOSAC" = "true" ]; then
+  GECO_TMP="$(mktemp -d)/gecoosac"
+  if clone https://github.com/laipeng668/luci-app-gecoosac "$GECO_TMP" main \
+     && [ -f "$GECO_TMP/gecoosac/Makefile" ] \
+     && [ -f "$GECO_TMP/luci-app-gecoosac/Makefile" ] \
+     && [ -f "$GECO_TMP/LICENSE" ]; then
+    rm -rf "$PKG_DIR/gecoosac" "$PKG_DIR/luci-app-gecoosac"
+    cp -r "$GECO_TMP/gecoosac" "$PKG_DIR/"
+    cp -r "$GECO_TMP/luci-app-gecoosac" "$PKG_DIR/"
+    cp -f "$GECO_TMP/LICENSE" "$PKG_DIR/gecoosac/LICENSE"
+    sed -i 's|\.\./LICENSE|$(CURDIR)/LICENSE|' "$PKG_DIR/gecoosac/Makefile"
+    if grep -q '\.\./LICENSE' "$PKG_DIR/gecoosac/Makefile"; then
+      echo "::error::gecoosac Makefile 里的 ../LICENSE 没替换成功，上游结构可能变了"
+      exit 1
+    fi
+    echo "   gecoosac 版本: $(grep -m1 '^PKG_VERSION' "$PKG_DIR/gecoosac/Makefile" 2>/dev/null)"
+  else
+    echo "::error::gecoosac 拉取失败或仓库结构变化（需要 gecoosac/ 与 luci-app-gecoosac/ 两个子目录）"
+    exit 1
+  fi
+  rm -rf "$GECO_TMP"
+fi
+
+# 校验：默认开启的插件必须拉到，否则 defconfig 会静默剔除
+if [ "$ADD_GECOOSAC" = "true" ]; then
+  for d in gecoosac luci-app-gecoosac; do
+    [ -f "$PKG_DIR/$d/Makefile" ] || { echo "::error::$d 未拉到，config 里的 =y 会被 defconfig 剔除"; exit 1; }
+  done
+fi
+if [ "$USES_IMMORTAL_LUCI" != "true" ]; then
+  if [ "$ADD_HOMEPROXY" = "true" ] && [ ! -f "$PKG_DIR/luci-app-homeproxy/Makefile" ]; then
+    echo "::error::luci-app-homeproxy 未拉到"; exit 1
+  fi
+  if [ "$ADD_ZEROTIER_LUCI" = "true" ] && [ ! -f "$PKG_DIR/luci-app-zerotier/Makefile" ]; then
+    echo "::error::luci-app-zerotier 未拉到"; exit 1
+  fi
+fi
+
+echo "=========================================="
+echo "diy-part1.sh 完成"
+echo "=========================================="
