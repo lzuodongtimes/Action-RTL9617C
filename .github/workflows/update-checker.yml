@@ -1,11 +1,10 @@
-#
-# 上游源码巡检：每 6 小时检查一次两棵源码树与共享 feed 的最新提交，
-# 有变动就立即触发对应的编译 workflow；无变动不触发。
-#
-# 监控对象：
+# 上游源码巡检 + 镜像快照同步：每 6 小时一次。
+# 探测三棵上游源码：
 #   openwrt      lyq1996/rtl9617c-openwrt            @ refactor  → build-openwrt.yml
 #   immortalwrt  crysister/rtl9617c-immortalwrt     @ master    → build-immortalwrt.yml
-#   packages     crysister/rtl9617c-packages        @ main      → 两棵树共享的 feed，变动触发两个构建
+#   packages     crysister/rtl9617c-packages        @ main      → 两棵树共享的 feed（含 submodule）
+# 可达且有变动：先把最新提交打成镜像快照 Release，再触发对应编译；
+# 不可达（删库 / 断网）：标记 frozen，停留在最后一次快照，不再触发新编译。
 #
 name: Update Checker
 
@@ -16,112 +15,233 @@ on:
     - cron: 0 */6 * * *
 
 permissions:
-  contents: write   # 回写 .ci/upstream-state.json
+  contents: write   # 创建 / 更新镜像快照 Release
   actions: write    # 触发 workflow_dispatch
+
+env:
+  OW_URL: https://github.com/lyq1996/rtl9617c-openwrt.git
+  OW_BRANCH: refactor
+  OW_MIRROR_TAG: mirror-rtl9617c-openwrt
+  OW_MIRROR_ASSET: openwrt-src.tar.gz
+  IW_URL: https://github.com/crysister/rtl9617c-immortalwrt.git
+  IW_BRANCH: master
+  IW_MIRROR_TAG: mirror-rtl9617c-immortalwrt
+  IW_MIRROR_ASSET: immortalwrt-src.tar.gz
+  PK_URL: https://github.com/crysister/rtl9617c-packages.git
+  PK_BRANCH: main
+  PK_MIRROR_TAG: mirror-rtl9617c-packages
+  PK_MIRROR_ASSET: packages-src.tar.gz
 
 jobs:
   check:
     runs-on: ubuntu-24.04
+    outputs:
+      ow_sha: ${{ steps.probe.outputs.ow_sha }}
+      iw_sha: ${{ steps.probe.outputs.iw_sha }}
+      pk_sha: ${{ steps.probe.outputs.pk_sha }}
+      ow_state: ${{ steps.probe.outputs.ow_state }}
+      iw_state: ${{ steps.probe.outputs.iw_state }}
+      pk_state: ${{ steps.probe.outputs.pk_state }}
+      sync_ow: ${{ steps.probe.outputs.sync_ow }}
+      sync_iw: ${{ steps.probe.outputs.sync_iw }}
+      sync_pk: ${{ steps.probe.outputs.sync_pk }}
+      dispatch_ow: ${{ steps.probe.outputs.dispatch_ow }}
+      dispatch_iw: ${{ steps.probe.outputs.dispatch_iw }}
     steps:
-    - name: Checkout
-      uses: actions/checkout@v4
-
-    - name: 读取上次记录的提交 SHA
-      id: state
-      run: |
-        python3 - <<'PY'
-        import json, os
-        p = ".ci/upstream-state.json"
-        st = json.load(open(p, encoding="utf-8")) if os.path.exists(p) else {}
-        with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as f:
-            for k in ("openwrt", "immortalwrt", "packages"):
-                f.write(f"old_{k}={st.get(k, '') or ''}\n")
-        print("上次记录:", {k: st.get(k, "") for k in ("openwrt", "immortalwrt", "packages")})
-        PY
-
-    - name: 取上游最新提交 SHA
-      id: remote
-      run: |
-        SHA_OW=$(git ls-remote https://github.com/lyq1996/rtl9617c-openwrt refs/heads/refactor | awk '{print $1}')
-        SHA_IW=$(git ls-remote https://github.com/crysister/rtl9617c-immortalwrt refs/heads/master | awk '{print $1}')
-        SHA_PK=$(git ls-remote https://github.com/crysister/rtl9617c-packages refs/heads/main | awk '{print $1}')
-        [ -n "$SHA_OW" ] && [ -n "$SHA_IW" ] && [ -n "$SHA_PK" ] || { echo "::error::ls-remote 取到空 SHA"; exit 1; }
-        echo "openwrt=$SHA_OW"     >> "$GITHUB_OUTPUT"
-        echo "immortalwrt=$SHA_IW" >> "$GITHUB_OUTPUT"
-        echo "packages=$SHA_PK"    >> "$GITHUB_OUTPUT"
-        echo "OpenWrt      refactor = $SHA_OW"
-        echo "ImmortalWrt  master   = $SHA_IW"
-        echo "Packages     main     = $SHA_PK"
-
-    - name: 比对并触发构建
-      id: dispatch
+    - name: 探测上游并比对快照记录
+      id: probe
       env:
-        OLD_OW: ${{ steps.state.outputs.old_openwrt }}
-        OLD_IW: ${{ steps.state.outputs.old_immortalwrt }}
-        OLD_PK: ${{ steps.state.outputs.old_packages }}
-        NEW_OW: ${{ steps.remote.outputs.openwrt }}
-        NEW_IW: ${{ steps.remote.outputs.immortalwrt }}
-        NEW_PK: ${{ steps.remote.outputs.packages }}
         GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
       run: |
-        set -euo pipefail
-        TRIGGER_OW=0
-        TRIGGER_IW=0
-        if [ -z "$OLD_OW" ] || [ "$OLD_OW" != "$NEW_OW" ]; then TRIGGER_OW=1; fi
-        if [ -z "$OLD_IW" ] || [ "$OLD_IW" != "$NEW_IW" ]; then TRIGGER_IW=1; fi
-        # 共享 feed 变动：两棵树都要重编
-        if [ -z "$OLD_PK" ] || [ "$OLD_PK" != "$NEW_PK" ]; then TRIGGER_OW=1; TRIGGER_IW=1; fi
+        set -u
 
-        if [ "$TRIGGER_OW" = 1 ]; then
-          echo "→ 触发 build-openwrt.yml"
-          gh workflow run build-openwrt.yml
-        else
-          echo "OpenWrt 无变化，跳过"
+        read_last_sha() {
+          gh release view "$1" --json body --jq '.body' 2>/dev/null \
+            | grep -m1 '^upstream_sha:' | awk '{print $2}' || true
+        }
+        probe() {
+          git ls-remote "$1" "refs/heads/$2" 2>/dev/null | awk '{print $1}'
+        }
+
+        OW_NEW=$(probe "$OW_URL" "$OW_BRANCH")
+        IW_NEW=$(probe "$IW_URL" "$IW_BRANCH")
+        PK_NEW=$(probe "$PK_URL" "$PK_BRANCH")
+
+        OW_OLD=$(read_last_sha "$OW_MIRROR_TAG")
+        IW_OLD=$(read_last_sha "$IW_MIRROR_TAG")
+        PK_OLD=$(read_last_sha "$PK_MIRROR_TAG")
+
+        OW_STATE=$([ -n "$OW_NEW" ] && echo active || echo frozen)
+        IW_STATE=$([ -n "$IW_NEW" ] && echo active || echo frozen)
+        PK_STATE=$([ -n "$PK_NEW" ] && echo active || echo frozen)
+
+        SYNC_OW=0; SYNC_IW=0; SYNC_PK=0
+        if [ "$OW_STATE" = active ]; then
+          { [ -z "$OW_OLD" ] || [ "$OW_OLD" != "$OW_NEW" ]; } && SYNC_OW=1
         fi
-        if [ "$TRIGGER_IW" = 1 ]; then
-          echo "→ 触发 build-immortalwrt.yml"
-          gh workflow run build-immortalwrt.yml
-        else
-          echo "ImmortalWrt 无变化，跳过"
+        if [ "$IW_STATE" = active ]; then
+          { [ -z "$IW_OLD" ] || [ "$IW_OLD" != "$IW_NEW" ]; } && SYNC_IW=1
+        fi
+        if [ "$PK_STATE" = active ]; then
+          { [ -z "$PK_OLD" ] || [ "$PK_OLD" != "$PK_NEW" ]; } && SYNC_PK=1
         fi
 
-        echo "trigger_openwrt=$TRIGGER_OW"     >> "$GITHUB_OUTPUT"
-        echo "trigger_immortalwrt=$TRIGGER_IW" >> "$GITHUB_OUTPUT"
+        # feed 是两棵树的共同依赖：feed 冻结则两棵都不编；树冻结则各自不编
+        DISPATCH_OW=0; DISPATCH_IW=0
+        if [ "$PK_STATE" = active ]; then
+          if [ "$OW_STATE" = active ]; then
+            { [ "$SYNC_OW" = 1 ] || [ "$SYNC_PK" = 1 ]; } && DISPATCH_OW=1
+          fi
+          if [ "$IW_STATE" = active ]; then
+            { [ "$SYNC_IW" = 1 ] || [ "$SYNC_PK" = 1 ]; } && DISPATCH_IW=1
+          fi
+        fi
+
+        {
+          echo "ow_sha=${OW_NEW:-}"
+          echo "iw_sha=${IW_NEW:-}"
+          echo "pk_sha=${PK_NEW:-}"
+          echo "ow_state=$OW_STATE"
+          echo "iw_state=$IW_STATE"
+          echo "pk_state=$PK_STATE"
+          echo "sync_ow=$SYNC_OW"
+          echo "sync_iw=$SYNC_IW"
+          echo "sync_pk=$SYNC_PK"
+          echo "dispatch_ow=$DISPATCH_OW"
+          echo "dispatch_iw=$DISPATCH_IW"
+        } >> "$GITHUB_OUTPUT"
+
+        echo "OpenWrt      $OW_STATE old=${OW_OLD:-空} new=${OW_NEW:-空} sync=$SYNC_OW dispatch=$DISPATCH_OW"
+        echo "ImmortalWrt  $IW_STATE old=${IW_OLD:-空} new=${IW_NEW:-空} sync=$SYNC_IW dispatch=$DISPATCH_IW"
+        echo "Packages     $PK_STATE old=${PK_OLD:-空} new=${PK_NEW:-空} sync=$SYNC_PK"
 
         {
           echo "## 上游巡检结果"
           echo ""
-          echo "| 源码 | 分支 | 上次 SHA | 最新 SHA | 动作 |"
-          echo "| --- | --- | --- | --- | --- |"
-          echo "| lyq1996/rtl9617c-openwrt | refactor | \`${OLD_OW:-（无记录）}\` | \`${NEW_OW}\` | $([ "$TRIGGER_OW" = 1 ] && echo 触发编译 || echo 无变化) |"
-          echo "| crysister/rtl9617c-immortalwrt | master | \`${OLD_IW:-（无记录）}\` | \`${NEW_IW}\` | $([ "$TRIGGER_IW" = 1 ] && echo 触发编译 || echo 无变化) |"
-          echo "| crysister/rtl9617c-packages | main | \`${OLD_PK:-（无记录）}\` | \`${NEW_PK}\` | feed 共享，变更并入两棵树 |"
+          echo "| 源码 | 分支 | 上次快照 SHA | 最新 SHA | 状态 | 动作 |"
+          echo "| --- | --- | --- | --- | --- | --- |"
+          echo "| lyq1996/rtl9617c-openwrt | refactor | ${OW_OLD:-（无快照）} | ${OW_NEW:-不可达} | $OW_STATE | $([ "$DISPATCH_OW" = 1 ] && echo 触发编译 || echo 无变化/冻结) |"
+          echo "| crysister/rtl9617c-immortalwrt | master | ${IW_OLD:-（无快照）} | ${IW_NEW:-不可达} | $IW_STATE | $([ "$DISPATCH_IW" = 1 ] && echo 触发编译 || echo 无变化/冻结) |"
+          echo "| crysister/rtl9617c-packages | main | ${PK_OLD:-（无快照）} | ${PK_NEW:-不可达} | $PK_STATE | feed 共享，变更并入两棵树 |"
         } >> "$GITHUB_STEP_SUMMARY"
 
-    - name: 回写最新 SHA 到状态文件
-      env:
-        NEW_OW: ${{ steps.remote.outputs.openwrt }}
-        NEW_IW: ${{ steps.remote.outputs.immortalwrt }}
-        NEW_PK: ${{ steps.remote.outputs.packages }}
+  sync-mirror:
+    needs: check
+    runs-on: ubuntu-24.04
+    env:
+      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+    steps:
+    - name: 同步 OpenWrt 树快照
+      if: needs.check.outputs.sync_ow == '1'
       run: |
-        python3 - <<'PY'
-        import json, os
-        p = ".ci/upstream-state.json"
-        st = json.load(open(p, encoding="utf-8")) if os.path.exists(p) else {}
-        st["openwrt"] = os.environ["NEW_OW"]
-        st["immortalwrt"] = os.environ["NEW_IW"]
-        st["packages"] = os.environ["NEW_PK"]
-        st["note"] = "巡检状态文件：记录上次已触发构建的上游提交 SHA。"
-        json.dump(st, open(p, "w", encoding="utf-8"), ensure_ascii=False, indent=2)
-        open(p, "a", encoding="utf-8").write("\n")
-        print("✅ 状态文件已更新")
-        PY
-        git config user.name  "github-actions[bot]"
-        git config user.email "github-actions[bot]@users.noreply.github.com"
-        git add .ci/upstream-state.json
-        if git diff --cached --quiet; then
-          echo "状态无变化，无需提交"
+        set -euo pipefail
+        WORK=/tmp/mirror-ow
+        rm -rf "$WORK"; mkdir -p "$WORK"
+        git clone --single-branch -b "$OW_BRANCH" "$OW_URL" "$WORK/openwrt"
+        SHA=$(git -C "$WORK/openwrt" rev-parse HEAD)
+        tar -czf "$WORK/$OW_MIRROR_ASSET" -C "$WORK" openwrt
+        {
+          echo "upstream_sha: $SHA"
+          echo "upstream_url: $OW_URL"
+          echo "mirrored_at: $(date -Iseconds)"
+          echo "status: active"
+        } > "$WORK/notes.md"
+        gh release create "$OW_MIRROR_TAG" "$WORK/$OW_MIRROR_ASSET" \
+          --title "镜像快照：rtl9617c-openwrt" --notes-file "$WORK/notes.md" || true
+        gh release upload "$OW_MIRROR_TAG" "$WORK/$OW_MIRROR_ASSET" --clobber
+        gh release edit "$OW_MIRROR_TAG" --notes-file "$WORK/notes.md"
+        echo "✅ OpenWrt 快照已刷新: $SHA"
+
+    - name: 冻结 OpenWrt 树快照标记
+      if: needs.check.outputs.ow_state == 'frozen'
+      run: |
+        {
+          echo "status: frozen"
+          echo "note: 上游不可达，保留最后一次快照；上游恢复后巡检会自动刷新。"
+        } > /tmp/frozen-notes.md
+        gh release edit "$OW_MIRROR_TAG" --notes-file /tmp/frozen-notes.md \
+          || echo "快照 Release 尚不存在，跳过冻结标记"
+
+    - name: 同步 ImmortalWrt 树快照
+      if: needs.check.outputs.sync_iw == '1'
+      run: |
+        set -euo pipefail
+        WORK=/tmp/mirror-iw
+        rm -rf "$WORK"; mkdir -p "$WORK"
+        git clone --single-branch -b "$IW_BRANCH" "$IW_URL" "$WORK/immortalwrt"
+        SHA=$(git -C "$WORK/immortalwrt" rev-parse HEAD)
+        tar -czf "$WORK/$IW_MIRROR_ASSET" -C "$WORK" immortalwrt
+        {
+          echo "upstream_sha: $SHA"
+          echo "upstream_url: $IW_URL"
+          echo "mirrored_at: $(date -Iseconds)"
+          echo "status: active"
+        } > "$WORK/notes.md"
+        gh release create "$IW_MIRROR_TAG" "$WORK/$IW_MIRROR_ASSET" \
+          --title "镜像快照：rtl9617c-immortalwrt" --notes-file "$WORK/notes.md" || true
+        gh release upload "$IW_MIRROR_TAG" "$WORK/$IW_MIRROR_ASSET" --clobber
+        gh release edit "$IW_MIRROR_TAG" --notes-file "$WORK/notes.md"
+        echo "✅ ImmortalWrt 快照已刷新: $SHA"
+
+    - name: 冻结 ImmortalWrt 树快照标记
+      if: needs.check.outputs.iw_state == 'frozen'
+      run: |
+        {
+          echo "status: frozen"
+          echo "note: 上游不可达，保留最后一次快照；上游恢复后巡检会自动刷新。"
+        } > /tmp/frozen-notes.md
+        gh release edit "$IW_MIRROR_TAG" --notes-file /tmp/frozen-notes.md \
+          || echo "快照 Release 尚不存在，跳过冻结标记"
+
+    - name: 同步 packages feed 快照（含 submodule）
+      if: needs.check.outputs.sync_pk == '1'
+      run: |
+        set -euo pipefail
+        WORK=/tmp/mirror-pk
+        rm -rf "$WORK"; mkdir -p "$WORK"
+        git clone --single-branch -b "$PK_BRANCH" "$PK_URL" "$WORK/packages"
+        git -C "$WORK/packages" submodule update --init --recursive
+        SHA=$(git -C "$WORK/packages" rev-parse HEAD)
+        tar -czf "$WORK/$PK_MIRROR_ASSET" -C "$WORK" packages
+        {
+          echo "upstream_sha: $SHA"
+          echo "upstream_url: $PK_URL"
+          echo "mirrored_at: $(date -Iseconds)"
+          echo "status: active"
+        } > "$WORK/notes.md"
+        gh release create "$PK_MIRROR_TAG" "$WORK/$PK_MIRROR_ASSET" \
+          --title "镜像快照：rtl9617c-packages" --notes-file "$WORK/notes.md" || true
+        gh release upload "$PK_MIRROR_TAG" "$WORK/$PK_MIRROR_ASSET" --clobber
+        gh release edit "$PK_MIRROR_TAG" --notes-file "$WORK/notes.md"
+        echo "✅ packages feed 快照已刷新: $SHA"
+
+    - name: 冻结 packages feed 快照标记
+      if: needs.check.outputs.pk_state == 'frozen'
+      run: |
+        {
+          echo "status: frozen"
+          echo "note: 上游 feed 不可达，保留最后一次快照；上游恢复后巡检会自动刷新。"
+        } > /tmp/frozen-notes.md
+        gh release edit "$PK_MIRROR_TAG" --notes-file /tmp/frozen-notes.md \
+          || echo "快照 Release 尚不存在，跳过冻结标记"
+
+  dispatch:
+    needs: [check, sync-mirror]
+    runs-on: ubuntu-24.04
+    env:
+      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+    steps:
+    - name: 触发对应编译
+      run: |
+        if [ "${{ needs.check.outputs.dispatch_ow }}" = "1" ]; then
+          echo "→ 触发 build-openwrt.yml"
+          gh workflow run build-openwrt.yml
         else
-          git commit -m "chore(checker): update upstream SHAs"
-          git push
+          echo "OpenWrt 无变化或已冻结，跳过"
+        fi
+        if [ "${{ needs.check.outputs.dispatch_iw }}" = "1" ]; then
+          echo "→ 触发 build-immortalwrt.yml"
+          gh workflow run build-immortalwrt.yml
+        else
+          echo "ImmortalWrt 无变化或已冻结，跳过"
         fi
