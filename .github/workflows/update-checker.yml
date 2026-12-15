@@ -168,9 +168,9 @@ jobs:
         set -euo pipefail
         WORK=/tmp/mirror-iw
         rm -rf "$WORK"; mkdir -p "$WORK"
-        git clone --single-branch -b "$IW_BRANCH" "$IW_URL" "$WORK/immortalwrt"
-        SHA=$(git -C "$WORK/immortalwrt" rev-parse HEAD)
-        tar -czf "$WORK/$IW_MIRROR_ASSET" -C "$WORK" immortalwrt
+        git clone --single-branch -b "$IW_BRANCH" "$IW_URL" "$WORK/openwrt"
+        SHA=$(git -C "$WORK/openwrt" rev-parse HEAD)
+        tar -czf "$WORK/$IW_MIRROR_ASSET" -C "$WORK" openwrt
         {
           echo "upstream_sha: $SHA"
           echo "upstream_url: $IW_URL"
