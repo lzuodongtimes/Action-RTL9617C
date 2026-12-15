@@ -44,6 +44,7 @@ on:
 
 env:
   BUILD_ROOT: /workdir
+  REPO: ${{ github.repository }}
   SOURCE: lyq1996/rtl9617c-openwrt
   REPO_URL: https://github.com/lyq1996/rtl9617c-openwrt
   REPO_BRANCH: refactor
@@ -111,11 +112,11 @@ jobs:
         df -hT $PWD
         rm -rf openwrt packages-src "$MIRROR_ASSET" "$PKG_MIRROR_ASSET"
         # 主树快照
-        gh release download "$MIRROR_TAG" --pattern "$MIRROR_ASSET" --dir /workdir
+        gh release download --repo "$REPO" "$MIRROR_TAG" --pattern "$MIRROR_ASSET" --dir /workdir
         tar -xzf "/workdir/$MIRROR_ASSET" -C /workdir
         [ -d /workdir/openwrt ] || { echo "::error::主树快照解包后缺少 openwrt/ 目录"; exit 1; }
         # packages feed 快照（含已落地的 submodule 工作树）
-        gh release download "$PKG_MIRROR_TAG" --pattern "$PKG_MIRROR_ASSET" --dir /workdir
+        gh release download --repo "$REPO" "$PKG_MIRROR_TAG" --pattern "$PKG_MIRROR_ASSET" --dir /workdir
         tar -xzf "/workdir/$PKG_MIRROR_ASSET" -C /workdir
         [ -d /workdir/packages ] || { echo "::error::feed 快照解包后缺少 packages/ 目录"; exit 1; }
         mv /workdir/packages /workdir/packages-src
@@ -456,11 +457,11 @@ jobs:
       env:
         GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
       run: |
-        gh release list --limit 100
-        gh release list --limit 100 --json tagName,createdAt \
+        gh release list --repo "$REPO" --limit 100
+        gh release list --repo "$REPO" --limit 100 --json tagName,createdAt \
           --jq 'sort_by(.createdAt) | reverse | .[3:] | .[].tagName' > /tmp/old-tags.txt
         while IFS= read -r tag; do
           [ -z "$tag" ] && continue
           echo "删除旧 release: $tag"
-          gh release delete "$tag" --yes --cleanup-tag || echo "警告：$tag 删除失败，跳过"
+          gh release delete --repo "$REPO" "$tag" --yes --cleanup-tag || echo "警告：$tag 删除失败，跳过"
         done < /tmp/old-tags.txt
