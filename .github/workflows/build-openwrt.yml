@@ -1,6 +1,7 @@
 # RTL9617C OpenWrt 固件编译（上游：lyq1996/rtl9617c-openwrt @ refactor）
-# 每 6h 由 check job 探测上游 HEAD，有更新才编；源码优先用镜像快照、缺失则从上游 clone。
-# 编完发布到本仓库 Release，并把 upstream_sha/pk_sha 写进 body 供下次比对。
+# 每 6h 由 check job 探测上游 HEAD：有更新则镜像源码并编译；上游删库/不可达则回退最后镜像
+# 快照继续（没编过补编一次、编过则保留），无镜像才冻结。编完发布到本仓库 Release，
+# 并把 upstream_sha/pk_sha 写进 body 供下次比对。
 #
 name: Build OpenWrt (rtl9617c)
 
@@ -42,7 +43,7 @@ on:
         options:
           - 'true'
           - 'false'
-  # 每 6 小时检测上游：HEAD 有更新才编译（判定在 check job），无变化跳过，避免浪费额度。
+  # 每 6 小时检测上游：有更新则镜像源码并编译，无变化跳过；上游删库/不可达回退最后镜像。
   # 错峰 10 分，避开整点高负载与 ImmortalWrt 的 40 分。
   schedule:
     - cron: '10 */6 * * *'
@@ -78,25 +79,65 @@ permissions:
   actions: write
 
 jobs:
-  # 上游检测：手动触发总是编译；定时触发仅在上游 HEAD
-  # 变化（或首次）时编译，无变化跳过以省额度。比对基准写在固件 release body 的
-  # upstream_sha / pk_sha 行（每次成功编译后由 tag step 写入）。
+  # 上游检测：带重试探测；可达就跟随上游，不可达（删库/网络中断）回退最后镜像快照。
+  # 比对基准写在固件 release body 的 upstream_sha / pk_sha 行。
+  # 输出 should_build 用 0/1（build/sync 的 if 判断 == '1'，勿改成 true/false）。
   check:
     runs-on: ubuntu-24.04
     outputs:
+      state: ${{ steps.check.outputs.state }}
+      source_mode: ${{ steps.check.outputs.source_mode }}
       should_build: ${{ steps.check.outputs.should_build }}
       upstream_sha: ${{ steps.check.outputs.upstream_sha }}
       pk_sha: ${{ steps.check.outputs.pk_sha }}
     steps:
-    - name: 探测上游并比对上次编译
+    - name: 探测上游（不可达回退镜像）并比对上次编译
       id: check
       env:
         GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
       run: |
         set -u
-        probe() { git ls-remote "$1" "refs/heads/$2" 2>/dev/null | awk 'NR==1{print $1}'; }
-        OW_NEW=$(probe "$REPO_URL" "$REPO_BRANCH")
-        PK_NEW=$(probe "$PK_URL" "$PK_BRANCH")
+        fetch_head() {
+          local u="$1" b="$2" v=""
+          for _ in 1 2 3; do
+            v=$(git ls-remote "$u" "refs/heads/$b" 2>/dev/null | awk 'NR==1{print $1}' || true)
+            if [ ${#v} -eq 40 ] && [ -z "$(printf %s "$v" | tr -d '0-9a-f')" ]; then
+              printf %s "$v"; return 0
+            fi
+            sleep 5
+          done
+          return 1
+        }
+        mirror_sha() {
+          gh release view --repo "$REPO" "$1" --json body --jq .body 2>/dev/null \
+            | grep -oE 'upstream_sha:[[:space:]]*[0-9a-f]{40}' | head -n1 | awk '{print $2}' || true
+        }
+
+        SOURCE_MODE=upstream
+        OW_NEW=""; PK_NEW=""
+        if OW_NEW=$(fetch_head "$REPO_URL" "$REPO_BRANCH") && PK_NEW=$(fetch_head "$PK_URL" "$PK_BRANCH"); then
+          echo "上游可达：主树=$OW_NEW feed=$PK_NEW"
+        else
+          echo "::warning::上游不可达（含删库/网络中断），回退最后镜像快照"
+          SOURCE_MODE=mirror
+          # 镜像 release body 里：主树 SHA 用 upstream_sha，feed SHA 用 pk_sha
+          OW_NEW=$(gh release view --repo "$REPO" "$MIRROR_TAG" --json body --jq .body 2>/dev/null \
+            | grep -oE 'upstream_sha:[[:space:]]*[0-9a-f]{40}' | head -n1 | awk '{print $2}' || true)
+          PK_NEW=$(gh release view --repo "$REPO" "$PKG_MIRROR_TAG" --json body --jq .body 2>/dev/null \
+            | grep -oE 'pk_sha:[[:space:]]*[0-9a-f]{40}' | head -n1 | awk '{print $2}' || true)
+          if [ ${#OW_NEW} -ne 40 ] || [ ${#PK_NEW} -ne 40 ]; then
+            echo "上游不可达且没有可用镜像快照，冻结本轮，保留最后固件版本。"
+            echo "state=frozen" >> "$GITHUB_OUTPUT"
+            echo "source_mode=none" >> "$GITHUB_OUTPUT"
+            echo "should_build=0" >> "$GITHUB_OUTPUT"
+            echo "upstream_sha=" >> "$GITHUB_OUTPUT"
+            echo "pk_sha=" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          echo "镜像回退 SHA：主树=$OW_NEW feed=$PK_NEW"
+        fi
+        echo "state=active" >> "$GITHUB_OUTPUT"
+        echo "source_mode=$SOURCE_MODE" >> "$GITHUB_OUTPUT"
 
         # 取最近一个本前缀固件 release 的 body，读出上次记录的 SHA
         LAST_TAG=$(gh release list --repo "$REPO" --json tagName,createdAt \
@@ -112,14 +153,12 @@ jobs:
         SHOULD=0; WHY=""
         if [ "$EVENT" != "schedule" ]; then
           SHOULD=1; WHY="手动触发，总是编译"
-        elif [ -z "$OW_NEW" ] || [ -z "$PK_NEW" ]; then
-          WHY="上游不可达（主树或 feed），跳过以保持现状"
         elif [ -z "$LAST_TAG" ]; then
           SHOULD=1; WHY="首次构建，无历史 release"
         elif [ "$OW_NEW" != "$LAST_OW" ] || [ "$PK_NEW" != "$LAST_PK" ]; then
-          SHOULD=1; WHY="上游有更新：主树 ${LAST_OW:-无}->${OW_NEW}，feed ${LAST_PK:-无}->${PK_NEW}"
+          SHOULD=1; WHY="源码有更新($SOURCE_MODE)：主树 ${LAST_OW:-无}->${OW_NEW}，feed ${LAST_PK:-无}->${PK_NEW}"
         else
-          WHY="上游无变化，跳过（省额度）"
+          WHY="源码未变($SOURCE_MODE)，跳过（省额度）"
         fi
 
         {
@@ -127,22 +166,55 @@ jobs:
           echo "upstream_sha=$OW_NEW"
           echo "pk_sha=$PK_NEW"
         } >> "$GITHUB_OUTPUT"
-        echo "event=$EVENT | last_tag=${LAST_TAG:-无}"
+        echo "event=$EVENT | last_tag=${LAST_TAG:-无} | source_mode=$SOURCE_MODE"
         echo "主树  上次=${LAST_OW:-无} 最新=${OW_NEW:-不可达}"
         echo "feed  上次=${LAST_PK:-无} 最新=${PK_NEW:-不可达}"
         echo "结论: should_build=$SHOULD — $WHY"
         {
           echo "## 上游检测结果"
           echo ""
-          echo "- 触发方式: $EVENT"
+          echo "- 触发方式: $EVENT | 源码: $SOURCE_MODE"
           echo "- 主树 \`$SOURCE@$REPO_BRANCH\`: 上次 \`${LAST_OW:-无}\` → 最新 \`${OW_NEW:-不可达}\`"
           echo "- feed \`$PK_URL@$PK_BRANCH\`: 上次 \`${LAST_PK:-无}\` → 最新 \`${PK_NEW:-不可达}\`"
           echo "- **结论: $([ "$SHOULD" = 1 ] && echo 编译 || echo 跳过) — $WHY**"
         } >> "$GITHUB_STEP_SUMMARY"
 
-  build:
+  # 上游可达且有更新时，把主树与 packages feed 打包成镜像快照发布到 release；
+  # 上游不可达（mirror 模式）时不刷新镜像，沿用最后一份快照供 build 回退使用。
+  sync-mirror:
     needs: check
-    if: ${{ needs.check.outputs.should_build == '1' }}
+    if: ${{ needs.check.outputs.state == 'active' && needs.check.outputs.should_build == '1' && needs.check.outputs.source_mode == 'upstream' }}
+    runs-on: ubuntu-24.04
+    steps:
+    - name: 镜像主树与 packages feed 到 release
+      env:
+        GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      run: |
+        set -euo pipefail
+        rm -rf /tmp/mirror-ow /tmp/mirror-pk "$MIRROR_ASSET" "$PKG_MIRROR_ASSET"
+        # 主树（保留 .git 浅克隆供 version.mk 生成版本号；解包后目录名须为 openwrt）
+        git clone --single-branch -b "$REPO_BRANCH" "$REPO_URL" /tmp/mirror-ow
+        OW_SHA=$(git -C /tmp/mirror-ow rev-parse HEAD)
+        mv /tmp/mirror-ow /tmp/openwrt
+        tar -czf "$MIRROR_ASSET" -C /tmp openwrt
+        gh release create --repo "$REPO" "$MIRROR_TAG" --title "源码镜像快照 $SOURCE" --notes "upstream_sha: $OW_SHA" || true
+        gh release upload --repo "$REPO" "$MIRROR_TAG" "$MIRROR_ASSET" --clobber
+        gh release edit --repo "$REPO" "$MIRROR_TAG" --notes "$(printf 'upstream_sha: %s\nmirrored_at: %s\nstatus: active' "$OW_SHA" "$(date -u +%Y-%m-%dT%H:%M:%SZ)")"
+        # packages feed（含 submodule，解包后目录名须为 packages）
+        git clone --single-branch -b "$PK_BRANCH" "$PK_URL" /tmp/mirror-pk
+        ( cd /tmp/mirror-pk && git submodule update --init --recursive ) || echo "::warning::packages submodule 更新失败，沿用已落地内容"
+        PK_SHA=$(git -C /tmp/mirror-pk rev-parse HEAD)
+        mv /tmp/mirror-pk /tmp/packages
+        tar -czf "$PKG_MIRROR_ASSET" -C /tmp packages
+        gh release create --repo "$REPO" "$PKG_MIRROR_TAG" --title "源码镜像快照 $PK_URL" --notes "upstream_sha: $PK_SHA" || true
+        gh release upload --repo "$REPO" "$PKG_MIRROR_TAG" "$PKG_MIRROR_ASSET" --clobber
+        gh release edit --repo "$REPO" "$PKG_MIRROR_TAG" --notes "$(printf 'upstream_sha: %s\npk_sha: %s\nmirrored_at: %s\nstatus: active' "$PK_SHA" "$PK_SHA" "$(date -u +%Y-%m-%dT%H:%M:%SZ)")"
+        rm -rf /tmp/openwrt /tmp/packages "$MIRROR_ASSET" "$PKG_MIRROR_ASSET"
+        echo "镜像已更新：主树 $OW_SHA / feed $PK_SHA"
+
+  build:
+    needs: [check, sync-mirror]
+    if: ${{ needs.check.outputs.state == 'active' && needs.check.outputs.should_build == '1' }}
     runs-on: ubuntu-24.04
     steps:
     - name: Checkout
@@ -182,7 +254,7 @@ jobs:
         set -euo pipefail
         df -hT $PWD
         rm -rf openwrt packages-src "$MIRROR_ASSET" "$PKG_MIRROR_ASSET"
-        # 主树：优先用历史镜像快照；镜像不存在时直接从上游 clone（checker 已移除，走此路为主）。
+        # 主树：优先用镜像快照（sync-mirror 已在上游可达时刷新；删库时沿用最后一份）；镜像不存在才 clone 兜底。
         if gh release download --repo "$REPO" "$MIRROR_TAG" --pattern "$MIRROR_ASSET" --dir /workdir 2>/dev/null \
            && tar -xzf "/workdir/$MIRROR_ASSET" -C /workdir; then
           echo "✅ 主树来自镜像快照 $MIRROR_TAG"
@@ -547,10 +619,11 @@ jobs:
         GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
       run: |
         gh release list --repo "$REPO" --limit 100
+        # 只清理本固件前缀的旧版本，绝不删除镜像快照（mirror-*）与固件最后版本
         gh release list --repo "$REPO" --limit 100 --json tagName,createdAt \
-          --jq 'sort_by(.createdAt) | reverse | .[3:] | .[].tagName' > /tmp/old-tags.txt
+          --jq "[.[] | select(.tagName | startswith(\"$RELEASE_PREFIX\"))] | sort_by(.createdAt) | reverse | .[3:][] | .tagName" > /tmp/old-tags.txt
         while IFS= read -r tag; do
           [ -z "$tag" ] && continue
-          echo "删除旧 release: $tag"
+          echo "删除旧固件 release: $tag"
           gh release delete --repo "$REPO" "$tag" --yes --cleanup-tag || echo "警告：$tag 删除失败，跳过"
         done < /tmp/old-tags.txt
