@@ -52,6 +52,8 @@ env:
   MIRROR_ASSET: openwrt-src.tar.gz
   PKG_MIRROR_TAG: mirror-rtl9617c-packages
   PKG_MIRROR_ASSET: packages-src.tar.gz
+  PK_URL: https://github.com/crysister/rtl9617c-packages
+  PK_BRANCH: main
   RELEASE_PREFIX: rtl9617c-openwrt-
   FEEDS_CONF: ''
   CONFIG_FILE: .config
@@ -111,14 +113,28 @@ jobs:
         set -euo pipefail
         df -hT $PWD
         rm -rf openwrt packages-src "$MIRROR_ASSET" "$PKG_MIRROR_ASSET"
-        # 主树快照
-        gh release download --repo "$REPO" "$MIRROR_TAG" --pattern "$MIRROR_ASSET" --dir /workdir
-        tar -xzf "/workdir/$MIRROR_ASSET" -C /workdir
-        [ -d /workdir/openwrt ] || { echo "::error::主树快照解包后缺少 openwrt/ 目录"; exit 1; }
-        # packages feed 快照（含已落地的 submodule 工作树）
-        gh release download --repo "$REPO" "$PKG_MIRROR_TAG" --pattern "$PKG_MIRROR_ASSET" --dir /workdir
-        tar -xzf "/workdir/$PKG_MIRROR_ASSET" -C /workdir
-        [ -d /workdir/packages ] || { echo "::error::feed 快照解包后缺少 packages/ 目录"; exit 1; }
+        # 主树：优先用镜像快照（update-checker 生成）；镜像不存在时直接从上游 clone 兜底，
+        # 这样手动 workflow_dispatch 不再因 release not found 在编译前就失败。
+        if gh release download --repo "$REPO" "$MIRROR_TAG" --pattern "$MIRROR_ASSET" --dir /workdir 2>/dev/null \
+           && tar -xzf "/workdir/$MIRROR_ASSET" -C /workdir; then
+          echo "✅ 主树来自镜像快照 $MIRROR_TAG"
+        else
+          echo "::warning::镜像 $MIRROR_TAG 不存在（update-checker 尚未生成），改为从上游 clone：$REPO_URL @ $REPO_BRANCH"
+          rm -rf /workdir/openwrt "$MIRROR_ASSET"
+          git clone --single-branch -b "$REPO_BRANCH" "$REPO_URL" /workdir/openwrt
+        fi
+        [ -d /workdir/openwrt ] || { echo "::error::主树准备后缺少 openwrt/ 目录"; exit 1; }
+        # packages feed：优先镜像快照（含已落地的 submodule 工作树）；缺失则 clone + submodule update 兜底。
+        if gh release download --repo "$REPO" "$PKG_MIRROR_TAG" --pattern "$PKG_MIRROR_ASSET" --dir /workdir 2>/dev/null \
+           && tar -xzf "/workdir/$PKG_MIRROR_ASSET" -C /workdir; then
+          echo "✅ feed 来自镜像快照 $PKG_MIRROR_TAG"
+        else
+          echo "::warning::镜像 $PKG_MIRROR_TAG 不存在，改为从上游 clone packages feed（含 submodule）"
+          rm -rf /workdir/packages "$PKG_MIRROR_ASSET"
+          git clone --single-branch -b "$PK_BRANCH" "$PK_URL" /workdir/packages
+          git -C /workdir/packages submodule update --init --recursive
+        fi
+        [ -d /workdir/packages ] || { echo "::error::feed 准备后缺少 packages/ 目录"; exit 1; }
         mv /workdir/packages /workdir/packages-src
         ln -sf /workdir/openwrt $GITHUB_WORKSPACE/openwrt
         cd openwrt
