@@ -504,15 +504,12 @@ jobs:
           set -eu
           mkdir -p release/factory release/migration release/uboot release/source
           # factory：三平台可用二进制（散文件，不再打包）
-          find dist/factory-* -type f -name 'rtl9617c-factory-*' -exec cp {} release/factory/ \
-;
+          find dist/factory-* -type f -name 'rtl9617c-factory-*' -exec cp {} release/factory/ +
           # migration 工具本体
           cp dist/migration-tools/rtl9617c-migration-tools release/migration/
           # uboot 各机型散文件：仅 boot.bin / fip.bin（不带上游 manifest.json）
-          find dist/uboot-* -type f \
-            \( -name '*.boot.bin' -o -name '*.fip.bin' \) \
-            -exec cp {} release/uboot/ \
-;
+          find dist/uboot-* -type f -name '*.boot.bin' -exec cp {} release/uboot/ +
+          find dist/uboot-* -type f -name '*.fip.bin' -exec cp {} release/uboot/ +
           # 上游源码快照 + 内核源码快照（防删库，最后一版可继续编译）
           cp -r dist/tools-source/. release/source/
           test -n "$(ls -A release/factory)"
