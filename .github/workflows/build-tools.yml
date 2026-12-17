@@ -1,4 +1,5 @@
 # RTL9617C 刷机配套工具编译（上游：lyq1996 三个工具仓）
+# 每 6h 探测上游 HEAD：有变更才编译；未变跳过，上游不可达冻结。
 # 产物统一发布到本仓库专用 Release（默认 tag: tools-latest，重复发布覆盖上传）：
 #   release/factory/    rtl9617c-factory 主机工具（linux x64 gnu/musl、windows x64）
 #   release/migration/   rtl9617c-migration-tools（aarch64-musl，跑在光猫上，含内核模块）
@@ -8,10 +9,13 @@
 name: Build flashing tools (rtl9617c)
 
 on:
+  schedule:
+    # 错峰 50 分，避开固件线的 10 / 40 分整点负载。
+    - cron: '50 */6 * * *'
   workflow_dispatch:
     inputs:
       publish:
-        description: '发布到 Release'
+        description: '发布到 Release（定时触发默认发布）'
         required: true
         default: 'true'
         type: choice
@@ -46,17 +50,112 @@ env:
   FACTORY_REPO: lyq1996/rtl9617c-factory
   MIGRATION_REPO: lyq1996/rtl9617c-migration-tools
   UBOOT_REPO: lyq1996/rtl9617c-uboot
+  CHECK_TAG: tools-latest
   TZ: Asia/Shanghai
   FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: true
 
 jobs:
-  # 解析上游三个仓的 HEAD SHA，并读出内核矩阵与机型矩阵。
-  setup:
+  # 上游探测：ls-remote 三个仓 HEAD，与 tools-latest 正文记录的 SHA 比对。
+  # 输出 should_build 0/1（下游 if 按 == '1' 判断，勿改成 true/false）。
+  check:
     runs-on: ubuntu-24.04
     outputs:
-      factory_sha: ${{ steps.refs.outputs.factory_sha }}
-      migration_sha: ${{ steps.refs.outputs.migration_sha }}
-      uboot_sha: ${{ steps.refs.outputs.uboot_sha }}
+      state: ${{ steps.check.outputs.state }}
+      source_mode: ${{ steps.check.outputs.source_mode }}
+      should_build: ${{ steps.check.outputs.should_build }}
+      factory_sha: ${{ steps.check.outputs.factory_sha }}
+      migration_sha: ${{ steps.check.outputs.migration_sha }}
+      uboot_sha: ${{ steps.check.outputs.uboot_sha }}
+    steps:
+      - name: 探测上游并比对上次工具 Release
+        id: check
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ env.CHECK_TAG }}
+        run: |
+          set -u
+          fetch_head() {
+            local u="$1" b="$2" v=""
+            for _ in 1 2 3; do
+              v=$(git ls-remote "$u" "refs/heads/$b" 2>/dev/null | awk 'NR==1{print $1}' || true)
+              if [ ${#v} -eq 40 ] && [ -z "$(printf %s "$v" | tr -d '0-9a-f')" ]; then
+                printf %s "$v"; return 0
+              fi
+              sleep 5
+            done
+            return 1
+          }
+          SOURCE_MODE=upstream
+          F_NEW=""; M_NEW=""; U_NEW=""
+          if F_NEW=$(fetch_head "https://github.com/$FACTORY_REPO" main) \
+             && M_NEW=$(fetch_head "https://github.com/$MIGRATION_REPO" main) \
+             && U_NEW=$(fetch_head "https://github.com/$UBOOT_REPO" main); then
+            echo "上游可达：factory=$F_NEW migration=$M_NEW uboot=$U_NEW"
+          else
+            echo "::warning::上游不可达，回退 $TAG 正文记录的 SHA"
+            SOURCE_MODE=mirror
+            LAST=$(gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json body --jq .body 2>/dev/null || true)
+            F_NEW=$(printf '%s\n' "$LAST" | grep -m1 '^factory_sha:' | awk '{print $2}' || true)
+            M_NEW=$(printf '%s\n' "$LAST" | grep -m1 '^migration_sha:' | awk '{print $2}' || true)
+            U_NEW=$(printf '%s\n' "$LAST" | grep -m1 '^uboot_sha:' | awk '{print $2}' || true)
+            if [ ${#F_NEW} -ne 40 ] || [ ${#M_NEW} -ne 40 ] || [ ${#U_NEW} -ne 40 ]; then
+              echo "上游不可达且 $TAG 没有可用 SHA，冻结本轮。"
+              {
+                echo "state=frozen"
+                echo "source_mode=none"
+                echo "should_build=0"
+                echo "factory_sha="
+                echo "migration_sha="
+                echo "uboot_sha="
+              } >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
+          fi
+          # 上次基准 SHA（tools-latest 正文）
+          LAST_BODY=$(gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json body --jq .body 2>/dev/null || true)
+          F_OLD=$(printf '%s\n' "$LAST_BODY" | grep -m1 '^factory_sha:' | awk '{print $2}' || true)
+          M_OLD=$(printf '%s\n' "$LAST_BODY" | grep -m1 '^migration_sha:' | awk '{print $2}' || true)
+          U_OLD=$(printf '%s\n' "$LAST_BODY" | grep -m1 '^uboot_sha:' | awk '{print $2}' || true)
+          EVENT="${{ github.event_name }}"
+          SHOULD=0; WHY=""
+          if [ "$EVENT" != "schedule" ]; then
+            SHOULD=1; WHY="手动触发，总是编译"
+          elif [ -z "$LAST_BODY" ]; then
+            SHOULD=1; WHY="首次构建，无历史工具 Release"
+          elif [ "$F_NEW" != "$F_OLD" ] || [ "$M_NEW" != "$M_OLD" ] || [ "$U_NEW" != "$U_OLD" ]; then
+            SHOULD=1; WHY="上游有更新($SOURCE_MODE)：factory ${F_OLD:-无}->${F_NEW}，migration ${M_OLD:-无}->${M_NEW}，uboot ${U_OLD:-无}->${U_NEW}"
+          else
+            WHY="上游未变($SOURCE_MODE)，跳过（省额度）"
+          fi
+          {
+            echo "state=active"
+            echo "source_mode=$SOURCE_MODE"
+            echo "should_build=$SHOULD"
+            echo "factory_sha=$F_NEW"
+            echo "migration_sha=$M_NEW"
+            echo "uboot_sha=$U_NEW"
+          } >> "$GITHUB_OUTPUT"
+          echo "event=$EVENT | source_mode=$SOURCE_MODE"
+          echo "factory  上次=${F_OLD:-无} 最新=${F_NEW:-不可达}"
+          echo "migration 上次=${M_OLD:-无} 最新=${M_NEW:-不可达}"
+          echo "uboot    上次=${U_OLD:-无} 最新=${U_NEW:-不可达}"
+          echo "结论: should_build=$SHOULD — $WHY"
+          {
+            echo "## 上游探测结果"
+            echo ""
+            echo "- 触发方式: $EVENT | 源码: $SOURCE_MODE"
+            echo "- factory \`$FACTORY_REPO\`: 上次 \`${F_OLD:-无}\` → 最新 \`${F_NEW:-不可达}\`"
+            echo "- migration \`$MIGRATION_REPO\`: 上次 \`${M_OLD:-无}\` → 最新 \`${M_NEW:-不可达}\`"
+            echo "- uboot \`$UBOOT_REPO\`: 上次 \`${U_OLD:-无}\` → 最新 \`${U_NEW:-不可达}\`"
+            echo "- **结论: $([ "$SHOULD" = 1 ] && echo 编译 || echo 跳过) — $WHY**"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  # 检出上游源码，读出内核矩阵与机型矩阵；仅在上游 active 且需要编译时运行。
+  matrix:
+    needs: check
+    if: ${{ needs.check.outputs.state == 'active' && needs.check.outputs.should_build == '1' }}
+    runs-on: ubuntu-24.04
+    outputs:
       kernels: ${{ steps.matrix.outputs.kernels }}
       boards: ${{ steps.matrix.outputs.boards }}
     steps:
@@ -75,12 +174,6 @@ jobs:
           repository: ${{ env.UBOOT_REPO }}
           ref: ${{ inputs.uboot_ref }}
           path: uboot
-      - id: refs
-        run: |
-          set -eu
-          echo "factory_sha=$(git -C factory rev-parse HEAD)"     >> "$GITHUB_OUTPUT"
-          echo "migration_sha=$(git -C migration rev-parse HEAD)" >> "$GITHUB_OUTPUT"
-          echo "uboot_sha=$(git -C uboot rev-parse HEAD)"        >> "$GITHUB_OUTPUT"
       - id: matrix
         env:
           WANT: ${{ inputs.boards }}
@@ -107,7 +200,8 @@ jobs:
 
   # factory 工具：主机端运行（生成本机 64 KiB factory.bin），三平台矩阵。
   factory:
-    needs: setup
+    needs: [check, matrix]
+    if: ${{ needs.check.outputs.state == 'active' && needs.check.outputs.should_build == '1' }}
     strategy:
       fail-fast: false
       matrix:
@@ -165,7 +259,7 @@ jobs:
         env:
           TARGET: ${{ matrix.target }}
           ARCHIVE: ${{ matrix.archive }}
-          VERSION: ${{ needs.setup.outputs.factory_sha }}
+          VERSION: ${{ needs.check.outputs.factory_sha }}
         run: |
           set -eu
           bin="target/$TARGET/release/rtl9617c-factory"
@@ -189,11 +283,12 @@ jobs:
 
   # 迁移工具依赖的内核模块：四个内核变体各编一个 rtl9617c_mtd_rw.ko。
   migration-modules:
-    needs: setup
+    needs: [check, matrix]
+    if: ${{ needs.check.outputs.state == 'active' && needs.check.outputs.should_build == '1' }}
     strategy:
       fail-fast: false
       matrix:
-        kernel: ${{ fromJSON(needs.setup.outputs.kernels) }}
+        kernel: ${{ fromJSON(needs.matrix.outputs.kernels) }}
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -229,7 +324,8 @@ jobs:
 
   # 迁移工具本体：aarch64-musl 静态链接，模块随二进制打包。
   migration-tool:
-    needs: [setup, migration-modules]
+    needs: [check, matrix, migration-modules]
+    if: ${{ needs.check.outputs.state == 'active' && needs.check.outputs.should_build == '1' }}
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -256,11 +352,12 @@ jobs:
 
   # 各机型 U-Boot：bl33 stub -> 签名 FIP -> 校验原厂备份 -> 打包 release 文件。
   uboot:
-    needs: setup
+    needs: [check, matrix]
+    if: ${{ needs.check.outputs.state == 'active' && needs.check.outputs.should_build == '1' }}
     strategy:
       fail-fast: false
       matrix:
-        board: ${{ fromJSON(needs.setup.outputs.boards) }}
+        board: ${{ fromJSON(needs.matrix.outputs.boards) }}
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     env:
@@ -327,8 +424,11 @@ jobs:
 
   # 汇总所有产物，生成 manifest 与 sha256sums，发布到 tools-latest。
   release:
-    needs: [setup, factory, migration-tool, uboot]
-    if: ${{ inputs.publish == 'true' }}
+    needs: [check, matrix, factory, migration-tool, uboot]
+    if: >-
+      ${{ needs.check.outputs.state == 'active' &&
+      needs.check.outputs.should_build == '1' &&
+      (inputs.publish == 'true' || github.event_name == 'schedule') }}
     runs-on: ubuntu-24.04
     permissions:
       contents: write
@@ -356,10 +456,10 @@ jobs:
           ls -lR release
       - name: Write manifest
         env:
-          FACTORY_SHA: ${{ needs.setup.outputs.factory_sha }}
-          MIGRATION_SHA: ${{ needs.setup.outputs.migration_sha }}
-          UBOOT_SHA: ${{ needs.setup.outputs.uboot_sha }}
-          BOARDS: ${{ needs.setup.outputs.boards }}
+          FACTORY_SHA: ${{ needs.check.outputs.factory_sha }}
+          MIGRATION_SHA: ${{ needs.check.outputs.migration_sha }}
+          UBOOT_SHA: ${{ needs.check.outputs.uboot_sha }}
+          BOARDS: ${{ needs.matrix.outputs.boards }}
           GITHUB_REPOSITORY_FACTORY: ${{ env.FACTORY_REPO }}
           GITHUB_REPOSITORY_MIGRATION: ${{ env.MIGRATION_REPO }}
           GITHUB_REPOSITORY_UBOOT: ${{ env.UBOOT_REPO }}
@@ -392,11 +492,24 @@ jobs:
             | sort -z | xargs -0 sha256sum > sha256sums.txt
           cat sha256sums.txt
       - name: Publish release
+        env:
+          FACTORY_SHA: ${{ needs.check.outputs.factory_sha }}
+          MIGRATION_SHA: ${{ needs.check.outputs.migration_sha }}
+          UBOOT_SHA: ${{ needs.check.outputs.uboot_sha }}
         run: |
           set -eu
           if ! gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
             gh release create "$TAG" --repo "$GITHUB_REPOSITORY" \
               --title "$TAG" --generate-notes --target "$GITHUB_SHA"
           fi
+          # 把本轮三个上游 SHA 写进正文，作为下次巡检的比对基准
+          cat > release-notes.md <<EOF
+          # 刷机配套工具 $TAG
+
+          - factory_sha: $FACTORY_SHA
+          - migration_sha: $MIGRATION_SHA
+          - uboot_sha: $UBOOT_SHA
+          EOF
+          gh release edit "$TAG" --repo "$GITHUB_REPOSITORY" --notes-file release-notes.md
           gh release upload "$TAG" release --repo "$GITHUB_REPOSITORY" --clobber
           echo "发布完成: $TAG"
