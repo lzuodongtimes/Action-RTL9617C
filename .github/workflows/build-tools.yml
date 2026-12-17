@@ -479,7 +479,6 @@ jobs:
     runs-on: ubuntu-24.04
     env:
       TAG: ${{ inputs.release_tag }}
-      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
     steps:
       - uses: actions/download-artifact@v4
         with:
@@ -555,18 +554,20 @@ jobs:
             echo "- uboot_sha: $UBOOT_SHA"
           } > release-notes.md
       - name: Publish release
-        uses: softprops/action-gh-release@v2
         env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        with:
-          tag_name: ${{ inputs.release_tag }}
-          body_path: release-notes.md
-          clobber: true
-          make_latest: false
-          files: |
-            release/factory/*
-            release/migration/*
-            release/uboot/*
-            release/source/*
-            release/manifest.json
-            release/sha256sums.txt
+          # 优先使用可选的 PAT 密钥 RELEASE_TOKEN；未配置则回退默认 GITHUB_TOKEN。
+          GH_TOKEN: ${{ secrets.RELEASE_TOKEN || secrets.GITHUB_TOKEN }}
+        run: |
+          set -eu
+          mapfile -t ASSETS < <(find release/factory release/migration release/uboot release/source -type f | sort)
+          ASSETS+=(release/manifest.json release/sha256sums.txt)
+          if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            echo "Release $TAG 已存在：覆盖上传资产并更新说明"
+            gh release upload "$TAG" --repo "$GITHUB_REPOSITORY" --clobber "${ASSETS[@]}"
+            gh release edit "$TAG" --repo "$GITHUB_REPOSITORY" --notes-file release-notes.md
+          else
+            echo "创建 Release $TAG"
+            gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --target main \
+              --notes-file release-notes.md "${ASSETS[@]}"
+          fi
+          echo "发布完成: https://github.com/$GITHUB_REPOSITORY/releases/tag/$TAG"
