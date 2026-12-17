@@ -3,7 +3,7 @@
 # 产物统一发布到本仓库专用 Release（默认 tag: tools-latest，重复发布覆盖上传）：
 #   release/factory/    rtl9617c-factory 主机工具（linux x64 gnu/musl、windows x64）
 #   release/migration/   rtl9617c-migration-tools（aarch64-musl，跑在光猫上，含内核模块）
-#   release/uboot/      各机型 <board>-boot.tar.gz（boot.bin / fip.bin / manifest.json / sha256sums）
+#   release/uboot/      各机型散文件 <board>.boot.bin / <board>.fip.bin / <board>.manifest.json
 #   release/source/     三个上游仓源码快照 + 模块构建所需内核源码 tarball（防删库，最后一版可继续编译）
 # 说明：固件本身由 build-openwrt.yml / build-immortalwrt.yml 产出，本 workflow 只做刷机配套。
 #
@@ -276,18 +276,15 @@ jobs:
       matrix:
         include:
           - target: x86_64-unknown-linux-gnu
-            archive: tar.gz
             packages: ""
             linker: ""
             linker_env: ""
           - target: x86_64-unknown-linux-musl
-            archive: tar.gz
             packages: musl-tools
             linker: musl-gcc
             linker_env: CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_LINKER
           - target: x86_64-pc-windows-gnu
-            archive: zip
-            packages: gcc-mingw-w64-x86-64 zip
+            packages: gcc-mingw-w64-x86-64
             linker: x86_64-w64-mingw32-gcc
             linker_env: CARGO_TARGET_X86_64_PC_WINDOWS_GNU_LINKER
     runs-on: ubuntu-22.04
@@ -327,27 +324,24 @@ jobs:
       - name: Package
         env:
           TARGET: ${{ matrix.target }}
-          ARCHIVE: ${{ matrix.archive }}
           VERSION: ${{ needs.check.outputs.factory_sha }}
         run: |
           set -eu
           bin="target/$TARGET/release/rtl9617c-factory"
           [ -f "$bin.exe" ] && bin="$bin.exe"
           name="rtl9617c-factory-${VERSION:0:12}-$TARGET"
-          mkdir -p "dist/$name"
-          cp "$bin" README.md "dist/$name/"
-          ( cd "dist/$name" && sha256sum ./* > sha256sums.txt )
-          if [ "$ARCHIVE" = "zip" ]; then
-            ( cd dist && zip -qr "$name.zip" "$name" )
+          mkdir -p "dist/factory/$TARGET"
+          # Release 直接放可用二进制，不再打 tar.gz/zip：Windows 产物保留 .exe
+          if [ "${bin: -4}" = ".exe" ]; then
+            cp "$bin" "dist/factory/$TARGET/$name.exe"
           else
-            ( cd dist && tar -czf "$name.tar.gz" "$name" )
+            cp "$bin" "dist/factory/$TARGET/$name"
           fi
-          rm -rf "dist/$name"
-          ls -l dist
+          ls -l "dist/factory/$TARGET"
       - uses: actions/upload-artifact@v4
         with:
           name: factory-${{ matrix.target }}
-          path: dist/*
+          path: dist/factory/**
           if-no-files-found: error
 
   # 迁移工具依赖的内核模块：四个内核变体各编一个 rtl9617c_mtd_rw.ko。
@@ -482,13 +476,12 @@ jobs:
           cp "output/$BOARD/$BOARD.boot.bin" \
              "output/$BOARD/$BOARD.fip.bin" \
              "output/$BOARD/$BOARD.manifest.json" "dist/$BOARD/"
-          ( cd "dist/$BOARD" && sha256sum ./* > sha256sums.txt )
-          tar -C dist -czf "$BOARD-boot.tar.gz" "$BOARD"
-          echo "artifact: $BOARD-boot.tar.gz"
+          # Release 直接放散文件，不再打 boot.tar.gz；校验和由汇总步骤统一生成
+          ls -l "dist/$BOARD"
       - uses: actions/upload-artifact@v4
         with:
           name: uboot-${{ matrix.board }}
-          path: ${{ matrix.board }}-boot.tar.gz
+          path: dist/$BOARD/**
           if-no-files-found: error
 
   # 汇总所有产物，生成 manifest 与 sha256sums，发布到 tools-latest。
@@ -510,12 +503,14 @@ jobs:
         run: |
           set -eu
           mkdir -p release/factory release/migration release/uboot release/source
-          # factory：三平台归档
-          cp dist/factory-*/*.tar.gz dist/factory-*/*.zip release/factory/ 2>/dev/null || true
+          # factory：三平台可用二进制（散文件，不再打包）
+          find dist/factory-* -type f -name 'rtl9617c-factory-*' -exec cp {} release/factory/ \;
           # migration 工具本体
           cp dist/migration-tools/rtl9617c-migration-tools release/migration/
-          # uboot 各机型归档
-          cp dist/uboot-*/*-boot.tar.gz release/uboot/
+          # uboot 各机型散文件：boot.bin / fip.bin / manifest.json
+          find dist/uboot-* -type f \
+            \( -name '*.boot.bin' -o -name '*.fip.bin' -o -name '*.manifest.json' \) \
+            -exec cp {} release/uboot/ \;
           # 上游源码快照 + 内核源码快照（防删库，最后一版可继续编译）
           cp -r dist/tools-source/. release/source/
           test -n "$(ls -A release/factory)"
@@ -589,7 +584,16 @@ jobs:
           set -eu
           mapfile -t ASSETS < <(find release/factory release/migration release/uboot release/source -type f | sort)
           ASSETS+=(release/manifest.json release/sha256sums.txt)
+          mapfile -t NEW_NAMES < <(printf '%s\n' "${ASSETS[@]}" | xargs -n1 basename | sort -u)
           if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            # 清理上一版遗留、本次不再发布的资产（例如旧的 tar.gz/zip 归档）
+            gh release view "$TAG" --repo "$GITHUB_REPOSITORY" \
+              --json assets --jq '.assets[] | "\(.id)\t\(.name)"' | while IFS=$'\t' read -r aid an; do
+              if ! [[ " ${NEW_NAMES[*]} " == *" $an "* ]]; then
+                echo "删除遗留资产: $an"
+                gh release delete-asset "$TAG" "$aid" --repo "$GITHUB_REPOSITORY" --yes || true
+              fi
+            done
             echo "Release $TAG 已存在：覆盖上传资产并更新说明"
             gh release upload "$TAG" --repo "$GITHUB_REPOSITORY" --clobber "${ASSETS[@]}"
             gh release edit "$TAG" --repo "$GITHUB_REPOSITORY" --notes-file release-notes.md
