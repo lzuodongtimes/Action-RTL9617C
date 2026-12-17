@@ -541,25 +541,33 @@ jobs:
           find . -type f ! -name sha256sums.txt ! -name manifest.json -print0 \
             | sort -z | xargs -0 sha256sum > sha256sums.txt
           cat sha256sums.txt
-      - name: Publish release
+      - name: Write release notes
         env:
           FACTORY_SHA: ${{ needs.check.outputs.factory_sha }}
           MIGRATION_SHA: ${{ needs.check.outputs.migration_sha }}
           UBOOT_SHA: ${{ needs.check.outputs.uboot_sha }}
         run: |
           set -eu
-          if ! gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
-            gh release create "$TAG" --repo "$GITHUB_REPOSITORY" \
-              --title "$TAG" --generate-notes --target "$GITHUB_SHA"
-          fi
-          # 把本轮三个上游 SHA 写进正文，作为下次巡检的比对基准
-          cat > release-notes.md <<EOF
-          # 刷机配套工具 $TAG
-
-          - factory_sha: $FACTORY_SHA
-          - migration_sha: $MIGRATION_SHA
-          - uboot_sha: $UBOOT_SHA
-          EOF
-          gh release edit "$TAG" --repo "$GITHUB_REPOSITORY" --notes-file release-notes.md
-          gh release upload "$TAG" release --repo "$GITHUB_REPOSITORY" --clobber
-          echo "发布完成: $TAG"
+          {
+            echo "# 刷机配套工具 $TAG"
+            echo ""
+            echo "- factory_sha: $FACTORY_SHA"
+            echo "- migration_sha: $MIGRATION_SHA"
+            echo "- uboot_sha: $UBOOT_SHA"
+          } > release-notes.md
+      - name: Publish release
+        uses: softprops/action-gh-release@v2
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        with:
+          tag_name: ${{ inputs.release_tag }}
+          body_path: release-notes.md
+          clobber: true
+          make_latest: false
+          files: |
+            release/factory/*
+            release/migration/*
+            release/uboot/*
+            release/source/*
+            release/manifest.json
+            release/sha256sums.txt
