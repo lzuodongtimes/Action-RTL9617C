@@ -590,7 +590,11 @@ jobs:
               --json assets --jq '.assets[] | "\(.id)\t\(.name)"' | while IFS=$'\t' read -r aid an; do
               if ! [[ " ${NEW_NAMES[*]} " == *" $an "* ]]; then
                 echo "删除遗留资产: $an"
-                gh release delete-asset "$TAG" "$aid" --repo "$GITHUB_REPOSITORY" --yes || true
+                curl -fsS -X DELETE \
+                  -H "Authorization: token $GH_TOKEN" \
+                  -H "Accept: application/vnd.github+json" \
+                  "https://api.github.com/repos/$GITHUB_REPOSITORY/releases/assets/$aid" \
+                  || echo "::warning::删除遗留资产失败: $an"
               fi
             done
             echo "Release $TAG 已存在：覆盖上传资产并更新说明"
