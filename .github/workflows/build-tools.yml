@@ -517,7 +517,7 @@ jobs:
           # uboot 各机型归档
           cp dist/uboot-*/*-boot.tar.gz release/uboot/
           # 上游源码快照 + 内核源码快照（防删库，最后一版可继续编译）
-          cp dist/tools-source/. release/source/
+          cp -r dist/tools-source/. release/source/
           test -n "$(ls -A release/factory)"
           test -f release/migration/rtl9617c-migration-tools
           test -n "$(ls -A release/uboot)"
