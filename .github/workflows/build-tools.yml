@@ -1,0 +1,402 @@
+# RTL9617C 刷机配套工具编译（上游：lyq1996 三个工具仓）
+# 产物统一发布到本仓库专用 Release（默认 tag: tools-latest，重复发布覆盖上传）：
+#   release/factory/    rtl9617c-factory 主机工具（linux x64 gnu/musl、windows x64）
+#   release/migration/   rtl9617c-migration-tools（aarch64-musl，跑在光猫上，含内核模块）
+#   release/uboot/      各机型 <board>-boot.tar.gz（boot.bin / fip.bin / manifest.json / sha256sums）
+# 说明：固件本身由 build-openwrt.yml / build-immortalwrt.yml 产出，本 workflow 只做刷机配套。
+#
+name: Build flashing tools (rtl9617c)
+
+on:
+  workflow_dispatch:
+    inputs:
+      publish:
+        description: '发布到 Release'
+        required: true
+        default: 'true'
+        type: choice
+        options:
+          - 'true'
+          - 'false'
+      release_tag:
+        description: '发布到的 Release tag（默认 tools-latest，重复构建覆盖）'
+        required: false
+        default: 'tools-latest'
+      factory_ref:
+        description: '上游 factory 分支 / 标签 / SHA'
+        required: false
+        default: 'main'
+      migration_ref:
+        description: '上游 migration-tools 分支 / 标签 / SHA'
+        required: false
+        default: 'main'
+      uboot_ref:
+        description: '上游 uboot 分支 / 标签 / SHA'
+        required: false
+        default: 'main'
+      boards:
+        description: '只编译指定 U-Boot 机型（all=全部），逗号分隔'
+        required: false
+        default: 'all'
+
+permissions:
+  contents: read
+
+env:
+  FACTORY_REPO: lyq1996/rtl9617c-factory
+  MIGRATION_REPO: lyq1996/rtl9617c-migration-tools
+  UBOOT_REPO: lyq1996/rtl9617c-uboot
+  TZ: Asia/Shanghai
+  FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: true
+
+jobs:
+  # 解析上游三个仓的 HEAD SHA，并读出内核矩阵与机型矩阵。
+  setup:
+    runs-on: ubuntu-24.04
+    outputs:
+      factory_sha: ${{ steps.refs.outputs.factory_sha }}
+      migration_sha: ${{ steps.refs.outputs.migration_sha }}
+      uboot_sha: ${{ steps.refs.outputs.uboot_sha }}
+      kernels: ${{ steps.matrix.outputs.kernels }}
+      boards: ${{ steps.matrix.outputs.boards }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          repository: ${{ env.FACTORY_REPO }}
+          ref: ${{ inputs.factory_ref }}
+          path: factory
+      - uses: actions/checkout@v4
+        with:
+          repository: ${{ env.MIGRATION_REPO }}
+          ref: ${{ inputs.migration_ref }}
+          path: migration
+      - uses: actions/checkout@v4
+        with:
+          repository: ${{ env.UBOOT_REPO }}
+          ref: ${{ inputs.uboot_ref }}
+          path: uboot
+      - id: refs
+        run: |
+          set -eu
+          echo "factory_sha=$(git -C factory rev-parse HEAD)"     >> "$GITHUB_OUTPUT"
+          echo "migration_sha=$(git -C migration rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+          echo "uboot_sha=$(git -C uboot rev-parse HEAD)"        >> "$GITHUB_OUTPUT"
+      - id: matrix
+        env:
+          WANT: ${{ inputs.boards }}
+        run: |
+          set -eu
+          kernels=$(jq -c . migration/.github/workflows/kernels.json)
+          boards=$(python3 - <<'PY'
+          import glob, json, os
+          want = os.environ.get("WANT", "").strip()
+          allb = sorted(os.path.basename(p)[:-5]
+                        for p in glob.glob("uboot/tools/release/boards/*.json"))
+          if want and want != "all":
+            want = [x.strip() for x in want.split(",") if x.strip()]
+            allb = [b for b in allb if b in want]
+          if not allb:
+              raise SystemExit("no matching board definition")
+          print(json.dumps(allb))
+          PY
+          )
+          echo "kernels=$kernels" >> "$GITHUB_OUTPUT"
+          echo "boards=$boards"   >> "$GITHUB_OUTPUT"
+          echo "内核矩阵: $kernels"
+          echo "机型矩阵: $boards"
+
+  # factory 工具：主机端运行（生成本机 64 KiB factory.bin），三平台矩阵。
+  factory:
+    needs: setup
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: x86_64-unknown-linux-gnu
+            archive: tar.gz
+            packages: ""
+            linker: ""
+            linker_env: ""
+          - target: x86_64-unknown-linux-musl
+            archive: tar.gz
+            packages: musl-tools
+            linker: musl-gcc
+            linker_env: CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_LINKER
+          - target: x86_64-pc-windows-gnu
+            archive: zip
+            packages: gcc-mingw-w64-x86-64 zip
+            linker: x86_64-w64-mingw32-gcc
+            linker_env: CARGO_TARGET_X86_64_PC_WINDOWS_GNU_LINKER
+    runs-on: ubuntu-22.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          repository: ${{ env.FACTORY_REPO }}
+          ref: ${{ inputs.factory_ref }}
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target/${{ matrix.target }}
+          key: cargo-factory-${{ matrix.target }}-${{ hashFiles('Cargo.lock') }}
+          restore-keys: |
+            cargo-factory-${{ matrix.target }}-
+      - name: Install cross packages
+        if: matrix.packages != ''
+        run: |
+          sudo apt-get update
+          sudo apt-get install --no-install-recommends -y ${{ matrix.packages }}
+      - name: Configure linker
+        if: matrix.linker != ''
+        run: echo "$LINKER_ENV=$LINKER" >> "$GITHUB_ENV"
+        env:
+          LINKER_ENV: ${{ matrix.linker_env }}
+          LINKER: ${{ matrix.linker }}
+      - name: Build
+        env:
+          TARGET: ${{ matrix.target }}
+        run: cargo build --release --locked --target "$TARGET"
+      - name: Package
+        env:
+          TARGET: ${{ matrix.target }}
+          ARCHIVE: ${{ matrix.archive }}
+          VERSION: ${{ needs.setup.outputs.factory_sha }}
+        run: |
+          set -eu
+          bin="target/$TARGET/release/rtl9617c-factory"
+          [ -f "$bin.exe" ] && bin="$bin.exe"
+          name="rtl9617c-factory-${VERSION:0:12}-$TARGET"
+          mkdir -p "dist/$name"
+          cp "$bin" README.md "dist/$name/"
+          ( cd "dist/$name" && sha256sum ./* > sha256sums.txt )
+          if [ "$ARCHIVE" = "zip" ]; then
+            ( cd dist && zip -qr "$name.zip" "$name" )
+          else
+            ( cd dist && tar -czf "$name.tar.gz" "$name" )
+          fi
+          rm -rf "dist/$name"
+          ls -l dist
+      - uses: actions/upload-artifact@v4
+        with:
+          name: factory-${{ matrix.target }}
+          path: dist/*
+          if-no-files-found: error
+
+  # 迁移工具依赖的内核模块：四个内核变体各编一个 rtl9617c_mtd_rw.ko。
+  migration-modules:
+    needs: setup
+    strategy:
+      fail-fast: false
+      matrix:
+        kernel: ${{ fromJSON(needs.setup.outputs.kernels) }}
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          repository: ${{ env.MIGRATION_REPO }}
+          ref: ${{ inputs.migration_ref }}
+      - name: Install deps
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            gcc-aarch64-linux-gnu binutils-aarch64-linux-gnu \
+            bc bison flex libssl-dev libelf-dev xz-utils curl python3 jq
+      - uses: actions/cache@v4
+        with:
+          path: ~/.cache/rtl9617c-kernels
+          key: kernel-${{ matrix.kernel.version }}
+      - name: Build module
+        env:
+          SERIES: ${{ matrix.kernel.series }}
+          VARIANT: ${{ matrix.kernel.variant }}
+          VERSION: ${{ matrix.kernel.version }}
+          URL: ${{ matrix.kernel.url }}
+          SHA256: ${{ matrix.kernel.sha256 }}
+          CONFIG: ${{ matrix.kernel.config }}
+          EXPECTED_MODULE_SIZE: ${{ matrix.kernel.expected_module_size }}
+          CROSS_COMPILE: aarch64-linux-gnu-
+        run: ./.github/workflows/build-module.sh
+      - uses: actions/upload-artifact@v4
+        with:
+          name: module-${{ matrix.kernel.series }}-${{ matrix.kernel.variant }}
+          path: modules/*.ko
+          if-no-files-found: error
+
+  # 迁移工具本体：aarch64-musl 静态链接，模块随二进制打包。
+  migration-tool:
+    needs: [setup, migration-modules]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          repository: ${{ env.MIGRATION_REPO }}
+          ref: ${{ inputs.migration_ref }}
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: module-*
+          merge-multiple: true
+          path: modules
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-unknown-linux-musl
+      - name: Build
+        env:
+          RTL9617C_REQUIRE_MODULES: "1"
+        run: cargo build --release --locked --target aarch64-unknown-linux-musl
+      - uses: actions/upload-artifact@v4
+        with:
+          name: migration-tools
+          path: target/aarch64-unknown-linux-musl/release/rtl9617c-migration-tools
+          if-no-files-found: error
+
+  # 各机型 U-Boot：bl33 stub -> 签名 FIP -> 校验原厂备份 -> 打包 release 文件。
+  uboot:
+    needs: setup
+    strategy:
+      fail-fast: false
+      matrix:
+        board: ${{ fromJSON(needs.setup.outputs.boards) }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    env:
+      BOARD: ${{ matrix.board }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          repository: ${{ env.UBOOT_REPO }}
+          ref: ${{ inputs.uboot_ref }}
+      - name: Install deps
+        run: |
+          sudo apt-get update
+          sudo apt-get install --no-install-recommends -y \
+            bc bison build-essential ccache device-tree-compiler flex \
+            gcc-aarch64-linux-gnu libc6-dev-arm64-cross \
+            gzip libncurses-dev libssl-dev \
+            openssl pkg-config python3 python3-cryptography python3-jsonschema \
+            python3-pyelftools python3-setuptools python3-yaml swig \
+            u-boot-tools uuid-dev xz-utils
+      - name: Cross toolchain sanity check
+        run: |
+          set -eu
+          aarch64-linux-gnu-gcc --version | head -1
+          printf '#include <stddef.h>\n#include <stdint.h>\nsize_t x;\n' \
+            | aarch64-linux-gnu-gcc -ffreestanding -mgeneral-regs-only \
+                -mstrict-align -x c - -c -o /dev/null
+          echo "cross toolchain ok"
+      - name: Set up ccache
+        run: |
+          mkdir -p "$HOME/.ccache/bin"
+          ln -sf "$(command -v ccache)" "$HOME/.ccache/bin/aarch64-linux-gnu-gcc"
+          echo "$HOME/.ccache/bin" >> "$GITHUB_PATH"
+          echo "CCACHE_DIR=$HOME/.ccache" >> "$GITHUB_ENV"
+          ccache -M 500M
+      - uses: actions/cache@v4
+        with:
+          path: ~/.ccache
+          key: ccache-uboot-${{ matrix.board }}-${{ github.sha }}
+          restore-keys: |
+            ccache-uboot-${{ matrix.board }}-
+            ccache-uboot-
+      - name: Build u-boot + signed image
+        run: |
+          set -eu
+          chmod +x build.sh tools/release/build_bl33.sh
+          ./build.sh "$BOARD" bl33
+          ./build.sh "$BOARD" pack
+          ./build.sh "$BOARD" verify
+      - name: Collect release files
+        run: |
+          set -eu
+          mkdir -p "dist/$BOARD"
+          cp "output/$BOARD/$BOARD.boot.bin" \
+             "output/$BOARD/$BOARD.fip.bin" \
+             "output/$BOARD/$BOARD.manifest.json" "dist/$BOARD/"
+          ( cd "dist/$BOARD" && sha256sum ./* > sha256sums.txt )
+          tar -C dist -czf "$BOARD-boot.tar.gz" "$BOARD"
+          echo "artifact: $BOARD-boot.tar.gz"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: uboot-${{ matrix.board }}
+          path: ${{ matrix.board }}-boot.tar.gz
+          if-no-files-found: error
+
+  # 汇总所有产物，生成 manifest 与 sha256sums，发布到 tools-latest。
+  release:
+    needs: [setup, factory, migration-tool, uboot]
+    if: ${{ inputs.publish == 'true' }}
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    env:
+      TAG: ${{ inputs.release_tag }}
+      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: false
+      - name: Assemble release bundle
+        run: |
+          set -eu
+          mkdir -p release/factory release/migration release/uboot
+          # factory：三平台归档
+          cp dist/factory-*/*.tar.gz dist/factory-*/*.zip release/factory/ 2>/dev/null || true
+          # migration 工具本体
+          cp dist/migration-tools/rtl9617c-migration-tools release/migration/
+          # uboot 各机型归档
+          cp dist/uboot-*/*-boot.tar.gz release/uboot/
+          test -n "$(ls -A release/factory)"
+          test -f release/migration/rtl9617c-migration-tools
+          test -n "$(ls -A release/uboot)"
+          ls -lR release
+      - name: Write manifest
+        env:
+          FACTORY_SHA: ${{ needs.setup.outputs.factory_sha }}
+          MIGRATION_SHA: ${{ needs.setup.outputs.migration_sha }}
+          UBOOT_SHA: ${{ needs.setup.outputs.uboot_sha }}
+          BOARDS: ${{ needs.setup.outputs.boards }}
+          GITHUB_REPOSITORY_FACTORY: ${{ env.FACTORY_REPO }}
+          GITHUB_REPOSITORY_MIGRATION: ${{ env.MIGRATION_REPO }}
+          GITHUB_REPOSITORY_UBOOT: ${{ env.UBOOT_REPO }}
+        run: |
+          set -eu
+          python3 - <<'PY'
+          import json, os, time
+          manifest = {
+              "built_at": time.strftime("%Y-%m-%dT%H:%M:%S%z"),
+              "upstream": {
+                  "factory":   {"repo": os.environ["GITHUB_REPOSITORY_FACTORY"],   "sha": os.environ["FACTORY_SHA"]},
+                  "migration": {"repo": os.environ["GITHUB_REPOSITORY_MIGRATION"], "sha": os.environ["MIGRATION_SHA"]},
+                  "uboot":     {"repo": os.environ["GITHUB_REPOSITORY_UBOOT"],     "sha": os.environ["UBOOT_SHA"]},
+              },
+              "boards": json.loads(os.environ["BOARDS"]),
+              "artifacts": {
+                  "factory": "release/factory/",
+                  "migration": "release/migration/rtl9617c-migration-tools",
+                  "uboot": "release/uboot/",
+              },
+          }
+          with open("release/manifest.json", "w") as f:
+              json.dump(manifest, f, indent=2, ensure_ascii=False)
+          PY
+      - name: Checksums
+        run: |
+          set -eu
+          cd release
+          find . -type f ! -name sha256sums.txt ! -name manifest.json -print0 \
+            | sort -z | xargs -0 sha256sum > sha256sums.txt
+          cat sha256sums.txt
+      - name: Publish release
+        run: |
+          set -eu
+          if ! gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release create "$TAG" --repo "$GITHUB_REPOSITORY" \
+              --title "$TAG" --generate-notes --target "$GITHUB_SHA"
+          fi
+          gh release upload "$TAG" release --repo "$GITHUB_REPOSITORY" --clobber
+          echo "发布完成: $TAG"
