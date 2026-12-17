@@ -4,7 +4,7 @@
 #   release/factory/    rtl9617c-factory 主机工具（linux x64 gnu/musl、windows x64）
 #   release/migration/   rtl9617c-migration-tools（aarch64-musl，跑在光猫上，含内核模块）
 #   release/uboot/      各机型 <board>-boot.tar.gz（boot.bin / fip.bin / manifest.json / sha256sums）
-#   release/source/     三个上游仓源码快照（防删库，最后一版可继续编译）
+#   release/source/     三个上游仓源码快照 + 模块构建所需内核源码 tarball（防删库，最后一版可继续编译）
 # 说明：固件本身由 build-openwrt.yml / build-immortalwrt.yml 产出，本 workflow 只做刷机配套。
 #
 name: Build flashing tools (rtl9617c)
@@ -201,8 +201,9 @@ jobs:
           echo "机型矩阵: $boards"
 
   # 上游源码快照：三个仓各打一份 src.tar.gz（保留浅 .git 供版本信息），
+  # 另附模块构建所需的内核源码 tarball（kernel.org，按 kernels.json 去重并校验 sha256）。
   # 随 tools-latest 发布；上游删库后可从这份快照继续编译。
-  # mirror 模式（上游不可达）：直接复用上一版 tools-latest 里的源码包。
+  # mirror 模式（上游不可达）：直接复用上一版 tools-latest 里的源码包与内核包。
   source-snapshot:
     needs: [check, matrix]
     if: ${{ needs.check.outputs.state == 'active' && needs.check.outputs.should_build == '1' }}
@@ -212,7 +213,7 @@ jobs:
       TAG: tools-latest
       MODE: ${{ needs.check.outputs.source_mode }}
     steps:
-      - name: 打包上游源码快照
+      - name: 打包上游源码快照（含内核源码）
         run: |
           set -eu
           mkdir -p snapshot
@@ -222,6 +223,24 @@ jobs:
             git clone --depth 1 --no-checkout "$url" "$dst"
             git -C "$dst" checkout "$ref"
           }
+          # 按 migration 仓 kernels.json 下载去重后的内核源码 tarball 并校验完整性，
+          # 同时落一份变体 -> 版本/URL/校验值/配置片段 的清单。
+          snapshot_kernels() {
+            local json="$1"
+            jq -c '.[]' "$json" | while read -r k; do
+              ver=$(echo "$k" | jq -r .version)
+              url=$(echo "$k" | jq -r .url)
+              sha=$(echo "$k" | jq -r .sha256)
+              kfile="snapshot/kernel-linux-$ver.tar.xz"
+              if [ ! -s "$kfile" ]; then
+                echo "下载内核源码 $ver <- $url"
+                curl -fL --retry 3 --retry-delay 2 -o "$kfile" "$url"
+              fi
+              echo "$sha  $kfile" | sha256sum -c -
+            done
+            jq '[.[] | {series, variant, version, url, sha256, config}]' "$json" \
+              > snapshot/kernel-manifest.json
+          }
           if [ "$MODE" = "upstream" ]; then
             clone_snapshot "https://github.com/$FACTORY_REPO"   "${{ inputs.factory_ref }}"   /tmp/factory
             clone_snapshot "https://github.com/$MIGRATION_REPO" "${{ inputs.migration_ref }}" /tmp/migration
@@ -229,20 +248,23 @@ jobs:
             tar -czf snapshot/factory-src.tar.gz   -C /tmp factory
             tar -czf snapshot/migration-src.tar.gz  -C /tmp migration
             tar -czf snapshot/uboot-src.tar.gz     -C /tmp uboot
+            snapshot_kernels /tmp/migration/.github/workflows/kernels.json
           else
-            echo "mirror 模式：复用 $TAG 上一版源码包"
+            echo "mirror 模式：复用 $TAG 上一版源码包与内核包"
             gh release download "$TAG" --repo "$GITHUB_REPOSITORY" \
               --pattern "factory-src.tar.gz" --pattern "migration-src.tar.gz" \
-              --pattern "uboot-src.tar.gz" --dir snapshot --clobber
+              --pattern "uboot-src.tar.gz" --pattern "kernel-*.tar.xz" \
+              --pattern "kernel-manifest.json" --dir snapshot --clobber
           fi
           for f in factory-src.tar.gz migration-src.tar.gz uboot-src.tar.gz; do
             test -s "snapshot/$f" || { echo "::error::缺少源码包 $f"; exit 1; }
           done
+          test -s snapshot/kernel-manifest.json || { echo "::error::缺少 kernel-manifest.json"; exit 1; }
           ls -lh snapshot
       - uses: actions/upload-artifact@v4
         with:
           name: tools-source
-          path: snapshot/*-src.tar.gz
+          path: snapshot/*
           if-no-files-found: error
 
   # factory 工具：主机端运行（生成本机 64 KiB factory.bin），三平台矩阵。
@@ -494,8 +516,8 @@ jobs:
           cp dist/migration-tools/rtl9617c-migration-tools release/migration/
           # uboot 各机型归档
           cp dist/uboot-*/*-boot.tar.gz release/uboot/
-          # 上游源码快照（防删库，最后一版可继续编译）
-          cp dist/tools-source/*-src.tar.gz release/source/
+          # 上游源码快照 + 内核源码快照（防删库，最后一版可继续编译）
+          cp dist/tools-source/. release/source/
           test -n "$(ls -A release/factory)"
           test -f release/migration/rtl9617c-migration-tools
           test -n "$(ls -A release/uboot)"
@@ -514,6 +536,11 @@ jobs:
           set -eu
           python3 - <<'PY'
           import json, os, time
+          kernel = []
+          km = "release/source/kernel-manifest.json"
+          if os.path.exists(km):
+              with open(km) as f:
+                  kernel = json.load(f)
           manifest = {
               "built_at": time.strftime("%Y-%m-%dT%H:%M:%S%z"),
               "upstream": {
@@ -521,6 +548,7 @@ jobs:
                   "migration": {"repo": os.environ["GITHUB_REPOSITORY_MIGRATION"], "sha": os.environ["MIGRATION_SHA"]},
                   "uboot":     {"repo": os.environ["GITHUB_REPOSITORY_UBOOT"],     "sha": os.environ["UBOOT_SHA"]},
               },
+              "kernels": kernel,
               "boards": json.loads(os.environ["BOARDS"]),
               "artifacts": {
                   "factory": "release/factory/",
