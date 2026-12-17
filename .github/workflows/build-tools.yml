@@ -3,7 +3,7 @@
 # 产物统一发布到本仓库专用 Release（默认 tag: tools-latest，重复发布覆盖上传）：
 #   release/factory/    rtl9617c-factory 主机工具（linux x64 gnu/musl、windows x64）
 #   release/migration/   rtl9617c-migration-tools（aarch64-musl，跑在光猫上，含内核模块）
-#   release/uboot/      各机型散文件 <board>.boot.bin / <board>.fip.bin / <board>.manifest.json
+#   release/uboot/      各机型散文件 <board>.boot.bin / <board>.fip.bin（上游 manifest.json 为构建溯源记录，不发布）
 #   release/source/     三个上游仓源码快照 + 模块构建所需内核源码 tarball（防删库，最后一版可继续编译）
 # 说明：固件本身由 build-openwrt.yml / build-immortalwrt.yml 产出，本 workflow 只做刷机配套。
 #
@@ -473,9 +473,9 @@ jobs:
         run: |
           set -eu
           mkdir -p "dist/$BOARD"
+          # 只发布刷机所需的 boot.bin / fip.bin；上游 .manifest.json 是构建溯源记录，不带入 Release
           cp "output/$BOARD/$BOARD.boot.bin" \
-             "output/$BOARD/$BOARD.fip.bin" \
-             "output/$BOARD/$BOARD.manifest.json" "dist/$BOARD/"
+             "output/$BOARD/$BOARD.fip.bin" "dist/$BOARD/"
           # Release 直接放散文件，不再打 boot.tar.gz；校验和由汇总步骤统一生成
           ls -l "dist/$BOARD"
       - uses: actions/upload-artifact@v4
@@ -507,9 +507,9 @@ jobs:
           find dist/factory-* -type f -name 'rtl9617c-factory-*' -exec cp {} release/factory/ \;
           # migration 工具本体
           cp dist/migration-tools/rtl9617c-migration-tools release/migration/
-          # uboot 各机型散文件：boot.bin / fip.bin / manifest.json
+          # uboot 各机型散文件：仅 boot.bin / fip.bin（不带上游 manifest.json）
           find dist/uboot-* -type f \
-            \( -name '*.boot.bin' -o -name '*.fip.bin' -o -name '*.manifest.json' \) \
+            \( -name '*.boot.bin' -o -name '*.fip.bin' \) \
             -exec cp {} release/uboot/ \;
           # 上游源码快照 + 内核源码快照（防删库，最后一版可继续编译）
           cp -r dist/tools-source/. release/source/
