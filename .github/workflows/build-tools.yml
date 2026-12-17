@@ -45,7 +45,8 @@ on:
         default: 'all'
 
 permissions:
-  contents: read
+  contents: write
+  actions: write
 
 env:
   FACTORY_REPO: lyq1996/rtl9617c-factory
@@ -476,8 +477,6 @@ jobs:
       needs.check.outputs.should_build == '1' &&
       (inputs.publish == 'true' || github.event_name == 'schedule') }}
     runs-on: ubuntu-24.04
-    permissions:
-      contents: write
     env:
       TAG: ${{ inputs.release_tag }}
       GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
