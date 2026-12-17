@@ -4,6 +4,7 @@
 #   release/factory/    rtl9617c-factory 主机工具（linux x64 gnu/musl、windows x64）
 #   release/migration/   rtl9617c-migration-tools（aarch64-musl，跑在光猫上，含内核模块）
 #   release/uboot/      各机型 <board>-boot.tar.gz（boot.bin / fip.bin / manifest.json / sha256sums）
+#   release/source/     三个上游仓源码快照（防删库，最后一版可继续编译）
 # 说明：固件本身由 build-openwrt.yml / build-immortalwrt.yml 产出，本 workflow 只做刷机配套。
 #
 name: Build flashing tools (rtl9617c)
@@ -197,6 +198,51 @@ jobs:
           echo "boards=$boards"   >> "$GITHUB_OUTPUT"
           echo "内核矩阵: $kernels"
           echo "机型矩阵: $boards"
+
+  # 上游源码快照：三个仓各打一份 src.tar.gz（保留浅 .git 供版本信息），
+  # 随 tools-latest 发布；上游删库后可从这份快照继续编译。
+  # mirror 模式（上游不可达）：直接复用上一版 tools-latest 里的源码包。
+  source-snapshot:
+    needs: [check, matrix]
+    if: ${{ needs.check.outputs.state == 'active' && needs.check.outputs.should_build == '1' }}
+    runs-on: ubuntu-24.04
+    env:
+      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      TAG: ${{ env.CHECK_TAG }}
+      MODE: ${{ needs.check.outputs.source_mode }}
+    steps:
+      - name: 打包上游源码快照
+        run: |
+          set -eu
+          mkdir -p snapshot
+          clone_snapshot() {
+            local url="$1" ref="$2" dst="$3"
+            rm -rf "$dst"
+            git clone --depth 1 --no-checkout "$url" "$dst"
+            git -C "$dst" checkout "$ref"
+          }
+          if [ "$MODE" = "upstream" ]; then
+            clone_snapshot "https://github.com/$FACTORY_REPO"   "${{ inputs.factory_ref }}"   /tmp/factory
+            clone_snapshot "https://github.com/$MIGRATION_REPO" "${{ inputs.migration_ref }}" /tmp/migration
+            clone_snapshot "https://github.com/$UBOOT_REPO"     "${{ inputs.uboot_ref }}"     /tmp/uboot
+            tar -czf snapshot/factory-src.tar.gz   -C /tmp factory
+            tar -czf snapshot/migration-src.tar.gz  -C /tmp migration
+            tar -czf snapshot/uboot-src.tar.gz     -C /tmp uboot
+          else
+            echo "mirror 模式：复用 $TAG 上一版源码包"
+            gh release download "$TAG" --repo "$GITHUB_REPOSITORY" \
+              --pattern "factory-src.tar.gz" --pattern "migration-src.tar.gz" \
+              --pattern "uboot-src.tar.gz" --dir snapshot --clobber
+          fi
+          for f in factory-src.tar.gz migration-src.tar.gz uboot-src.tar.gz; do
+            test -s "snapshot/$f" || { echo "::error::缺少源码包 $f"; exit 1; }
+          done
+          ls -lh snapshot
+      - uses: actions/upload-artifact@v4
+        with:
+          name: tools-source
+          path: snapshot/*-src.tar.gz
+          if-no-files-found: error
 
   # factory 工具：主机端运行（生成本机 64 KiB factory.bin），三平台矩阵。
   factory:
@@ -424,7 +470,7 @@ jobs:
 
   # 汇总所有产物，生成 manifest 与 sha256sums，发布到 tools-latest。
   release:
-    needs: [check, matrix, factory, migration-tool, uboot]
+    needs: [check, matrix, source-snapshot, factory, migration-tool, uboot]
     if: >-
       ${{ needs.check.outputs.state == 'active' &&
       needs.check.outputs.should_build == '1' &&
@@ -443,16 +489,19 @@ jobs:
       - name: Assemble release bundle
         run: |
           set -eu
-          mkdir -p release/factory release/migration release/uboot
+          mkdir -p release/factory release/migration release/uboot release/source
           # factory：三平台归档
           cp dist/factory-*/*.tar.gz dist/factory-*/*.zip release/factory/ 2>/dev/null || true
           # migration 工具本体
           cp dist/migration-tools/rtl9617c-migration-tools release/migration/
           # uboot 各机型归档
           cp dist/uboot-*/*-boot.tar.gz release/uboot/
+          # 上游源码快照（防删库，最后一版可继续编译）
+          cp dist/tools-source/*-src.tar.gz release/source/
           test -n "$(ls -A release/factory)"
           test -f release/migration/rtl9617c-migration-tools
           test -n "$(ls -A release/uboot)"
+          test -n "$(ls -A release/source)"
           ls -lR release
       - name: Write manifest
         env:
@@ -479,6 +528,7 @@ jobs:
                   "factory": "release/factory/",
                   "migration": "release/migration/rtl9617c-migration-tools",
                   "uboot": "release/uboot/",
+                  "source": "release/source/",
               },
           }
           with open("release/manifest.json", "w") as f:
