@@ -72,7 +72,7 @@ jobs:
         id: check
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          TAG: ${{ env.CHECK_TAG }}
+          TAG: tools-latest
         run: |
           set -u
           fetch_head() {
@@ -162,17 +162,17 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          repository: ${{ env.FACTORY_REPO }}
+          repository: lyq1996/rtl9617c-factory
           ref: ${{ inputs.factory_ref }}
           path: factory
       - uses: actions/checkout@v4
         with:
-          repository: ${{ env.MIGRATION_REPO }}
+          repository: lyq1996/rtl9617c-migration-tools
           ref: ${{ inputs.migration_ref }}
           path: migration
       - uses: actions/checkout@v4
         with:
-          repository: ${{ env.UBOOT_REPO }}
+          repository: lyq1996/rtl9617c-uboot
           ref: ${{ inputs.uboot_ref }}
           path: uboot
       - id: matrix
@@ -208,7 +208,7 @@ jobs:
     runs-on: ubuntu-24.04
     env:
       GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-      TAG: ${{ env.CHECK_TAG }}
+      TAG: tools-latest
       MODE: ${{ needs.check.outputs.source_mode }}
     steps:
       - name: 打包上游源码快照
@@ -272,7 +272,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          repository: ${{ env.FACTORY_REPO }}
+          repository: lyq1996/rtl9617c-factory
           ref: ${{ inputs.factory_ref }}
       - uses: dtolnay/rust-toolchain@stable
         with:
@@ -339,7 +339,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          repository: ${{ env.MIGRATION_REPO }}
+          repository: lyq1996/rtl9617c-migration-tools
           ref: ${{ inputs.migration_ref }}
       - name: Install deps
         run: |
@@ -376,7 +376,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          repository: ${{ env.MIGRATION_REPO }}
+          repository: lyq1996/rtl9617c-migration-tools
           ref: ${{ inputs.migration_ref }}
       - uses: actions/download-artifact@v4
         with:
@@ -411,7 +411,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          repository: ${{ env.UBOOT_REPO }}
+          repository: lyq1996/rtl9617c-uboot
           ref: ${{ inputs.uboot_ref }}
       - name: Install deps
         run: |
@@ -509,9 +509,9 @@ jobs:
           MIGRATION_SHA: ${{ needs.check.outputs.migration_sha }}
           UBOOT_SHA: ${{ needs.check.outputs.uboot_sha }}
           BOARDS: ${{ needs.matrix.outputs.boards }}
-          GITHUB_REPOSITORY_FACTORY: ${{ env.FACTORY_REPO }}
-          GITHUB_REPOSITORY_MIGRATION: ${{ env.MIGRATION_REPO }}
-          GITHUB_REPOSITORY_UBOOT: ${{ env.UBOOT_REPO }}
+          GITHUB_REPOSITORY_FACTORY: lyq1996/rtl9617c-factory
+          GITHUB_REPOSITORY_MIGRATION: lyq1996/rtl9617c-migration-tools
+          GITHUB_REPOSITORY_UBOOT: lyq1996/rtl9617c-uboot
         run: |
           set -eu
           python3 - <<'PY'
