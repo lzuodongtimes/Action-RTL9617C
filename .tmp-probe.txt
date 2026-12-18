@@ -1,3 +1,0 @@
-line1: quotes "a b" and backslash \b
-line2: tab	here
-line3 done
