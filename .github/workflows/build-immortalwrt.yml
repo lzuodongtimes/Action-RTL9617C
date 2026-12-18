@@ -617,6 +617,7 @@ jobs:
       with:
         tag_name: ${{ steps.tag.outputs.release_tag }}
         body_path: release.txt
+        fail_on_unmatched_files: true
         files: |
           ${{ env.FIRMWARE }}/*
           src-release/immortalwrt-src.tar.gz
@@ -626,11 +627,16 @@ jobs:
       if: env.UPLOAD_RELEASE == 'true' && !cancelled()
       env:
         GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        CUR_TAG: ${{ steps.tag.outputs.release_tag }}
       run: |
-        gh release list --repo "$REPO" --limit 100
-        # 只清理本固件前缀的旧版本；源码已随每个固件 release 一起发布
-        gh release list --repo "$REPO" --limit 100 --json tagName,createdAt \
-          --jq "[.[] | select(.tagName | startswith(\"$RELEASE_PREFIX\"))] | sort_by(.createdAt) | reverse | .[3:][] | .tagName" > /tmp/old-tags.txt
+        set -u
+        # 只清理本固件前缀的旧版本；源码已随每个固件 release 一起发布。
+        # 用 REST API 的 created_at（刚发布的条目也有值）排序，并显式排除当前版本，
+        # 避免 gh release list 的 createdAt 空值把最新版误删。
+        gh api "repos/$REPO/releases?per_page=100" --jq \
+          "[.[] | select(.tag_name | startswith(\"$RELEASE_PREFIX\"))]
+           | map(select(.tag_name != \"$CUR_TAG\"))
+           | sort_by(.created_at) | reverse | .[3:][] | .tag_name" > /tmp/old-tags.txt
         while IFS= read -r tag; do
           [ -z "$tag" ] && continue
           echo "删除旧固件 release: $tag"
