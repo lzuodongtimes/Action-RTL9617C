@@ -1,2 +1,0 @@
-line1 "q" \b
-line2	end
