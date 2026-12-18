@@ -52,6 +52,10 @@ env:
   FACTORY_REPO: lyq1996/rtl9617c-factory
   MIGRATION_REPO: lyq1996/rtl9617c-migration-tools
   UBOOT_REPO: lyq1996/rtl9617c-uboot
+  # schedule 事件不带 workflow_dispatch 输入，inputs.* 会是空串；这里兜底到上游默认分支 main。
+  FACTORY_REF: ${{ inputs.factory_ref || 'main' }}
+  MIGRATION_REF: ${{ inputs.migration_ref || 'main' }}
+  UBOOT_REF: ${{ inputs.uboot_ref || 'main' }}
   CHECK_TAG: tools-latest
   TZ: Asia/Shanghai
   FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: true
@@ -164,17 +168,17 @@ jobs:
       - uses: actions/checkout@v4
         with:
           repository: lyq1996/rtl9617c-factory
-          ref: ${{ inputs.factory_ref }}
+          ref: ${{ env.FACTORY_REF }}
           path: factory
       - uses: actions/checkout@v4
         with:
           repository: lyq1996/rtl9617c-migration-tools
-          ref: ${{ inputs.migration_ref }}
+          ref: ${{ env.MIGRATION_REF }}
           path: migration
       - uses: actions/checkout@v4
         with:
           repository: lyq1996/rtl9617c-uboot
-          ref: ${{ inputs.uboot_ref }}
+          ref: ${{ env.UBOOT_REF }}
           path: uboot
       - id: matrix
         env:
@@ -221,7 +225,8 @@ jobs:
             local url="$1" ref="$2" dst="$3"
             rm -rf "$dst"
             git clone --depth 1 --no-checkout "$url" "$dst"
-            git -C "$dst" checkout "$ref"
+            # ref 为空（定时事件无输入）时回退到克隆下来的 HEAD，避免 checkout "" 报 empty pathspec
+            git -C "$dst" checkout "${ref:-HEAD}"
           }
           # 按 migration 仓 kernels.json 下载去重后的内核源码 tarball 并校验完整性，
           # 同时落一份变体 -> 版本/URL/校验值/配置片段 的清单。
@@ -242,9 +247,9 @@ jobs:
               > snapshot/kernel-manifest.json
           }
           if [ "$MODE" = "upstream" ]; then
-            clone_snapshot "https://github.com/$FACTORY_REPO"   "${{ inputs.factory_ref }}"   /tmp/factory
-            clone_snapshot "https://github.com/$MIGRATION_REPO" "${{ inputs.migration_ref }}" /tmp/migration
-            clone_snapshot "https://github.com/$UBOOT_REPO"     "${{ inputs.uboot_ref }}"     /tmp/uboot
+            clone_snapshot "https://github.com/$FACTORY_REPO"   "$FACTORY_REF"   /tmp/factory
+            clone_snapshot "https://github.com/$MIGRATION_REPO" "$MIGRATION_REF" /tmp/migration
+            clone_snapshot "https://github.com/$UBOOT_REPO"     "$UBOOT_REF"     /tmp/uboot
             tar -czf snapshot/factory-src.tar.gz   -C /tmp factory
             tar -czf snapshot/migration-src.tar.gz  -C /tmp migration
             tar -czf snapshot/uboot-src.tar.gz     -C /tmp uboot
@@ -293,7 +298,7 @@ jobs:
       - uses: actions/checkout@v4
         with:
           repository: lyq1996/rtl9617c-factory
-          ref: ${{ inputs.factory_ref }}
+          ref: ${{ env.FACTORY_REF }}
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: ${{ matrix.target }}
@@ -357,7 +362,7 @@ jobs:
       - uses: actions/checkout@v4
         with:
           repository: lyq1996/rtl9617c-migration-tools
-          ref: ${{ inputs.migration_ref }}
+          ref: ${{ env.MIGRATION_REF }}
       - name: Install deps
         run: |
           sudo apt-get update
@@ -394,7 +399,7 @@ jobs:
       - uses: actions/checkout@v4
         with:
           repository: lyq1996/rtl9617c-migration-tools
-          ref: ${{ inputs.migration_ref }}
+          ref: ${{ env.MIGRATION_REF }}
       - uses: actions/download-artifact@v4
         with:
           pattern: module-*
@@ -429,7 +434,7 @@ jobs:
       - uses: actions/checkout@v4
         with:
           repository: lyq1996/rtl9617c-uboot
-          ref: ${{ inputs.uboot_ref }}
+          ref: ${{ env.UBOOT_REF }}
       - name: Install deps
         run: |
           sudo apt-get update
@@ -493,7 +498,7 @@ jobs:
       (inputs.publish == 'true' || github.event_name == 'schedule') }}
     runs-on: ubuntu-24.04
     env:
-      TAG: ${{ inputs.release_tag }}
+      TAG: ${{ inputs.release_tag || 'tools-latest' }}
     steps:
       - uses: actions/download-artifact@v4
         with:
