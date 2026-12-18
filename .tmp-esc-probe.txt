@@ -1,2 +1,0 @@
-line1\backslash
-line2 "quote" and [a-z]\|b
