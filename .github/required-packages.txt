@@ -5,7 +5,7 @@
 #   !name         → 必须**不**启用（防撞车）
 #   # 开头 / 空行 → 忽略
 #
-# RTL9617C 原生 PON / PE / QoS-v2 + frpc + zerotier + homeproxy + gecoosac
+# RTL9617C 原生 PON / PE / QoS-v2
 # ---------------------------------------------------------------
 # RTL9617C 原生 PON / PE 协处理器 / QoS-v2 硬件流控与 DPI
 # 注：FXS（PT1500-H10）与 rtw89/WFO（TYFZA1 等）属于单机型 DEVICE_PACKAGES，
@@ -16,16 +16,7 @@ luci-app-rtl9617c-pon
 luci-app-rtl9617c-qos-v2
 luci-app-rtl9617c-pe
 # ---------------------------------------------------------------
-# 附加插件组合
-luci-app-frpc
-frpc
-luci-app-zerotier
-zerotier
-luci-app-homeproxy
-sing-box-tiny
-# 集客 AC：两个目录必须同时在（luci 界面 LUCI_DEPENDS 依赖 gecoosac 及其 PROVIDES）
-luci-app-gecoosac
-gecoosac
+# 通用基础工具
 openssl-util
 coreutils-timeout
 # 硬件转发 / 隧道 / BBR 基础链路
@@ -40,3 +31,14 @@ kmod-tcp-bbr
 !sing-box
 !luci-app-airoha-npu
 !luci-app-rtl9617c-qos
+# ---------------------------------------------------------------
+# 2026-12-19 起不再编译的四个插件（homeproxy / frp / 集客AC / zerotier）：
+# defconfig 之后必须**不**启用，防止被依赖悄悄拉回
+!frpc
+!luci-app-frpc
+!zerotier
+!luci-app-zerotier
+!sing-box-tiny
+!luci-app-homeproxy
+!gecoosac
+!luci-app-gecoosac

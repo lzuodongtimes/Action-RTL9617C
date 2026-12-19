@@ -32,9 +32,11 @@ clone() {  # clone <url> <dir> [branch]
   return 1
 }
 
-ADD_GECOOSAC=true
-ADD_HOMEPROXY=true
-ADD_ZEROTIER_LUCI=true
+# 2026-12-19 按需求移除四个插件（homeproxy / frp / 集客AC控制器 / zerotier）：
+# 对应源码不再拉取；frpc 来自 rtl9617c feed，靠 .config 关闭即可。
+ADD_GECOOSAC=false
+ADD_HOMEPROXY=false
+ADD_ZEROTIER_LUCI=false
 USES_IMMORTAL_LUCI=false
 if [ -f feeds.conf.default ] && grep -qi 'immortalwrt/luci' feeds.conf.default; then
   USES_IMMORTAL_LUCI=true
@@ -67,7 +69,7 @@ if [ "$ADD_ZEROTIER_LUCI" = "true" ]; then
        && [ -f "$ZT_TMP/applications/luci-app-zerotier/Makefile" ]; then
       rm -rf "$PKG_DIR/luci-app-zerotier"
       cp -r "$ZT_TMP/applications/luci-app-zerotier" "$PKG_DIR/luci-app-zerotier"
-      sed -i 's|include \.\./\.\./luci\.mk|include $(TOPDIR)/feeds/luci/luci.mk|' "$PKG_DIR/luci-app-zerotier/Makefile"
+      sed -i 's|include \./\.\./luci\.mk|include $(TOPDIR)/feeds/luci/luci.mk|' "$PKG_DIR/luci-app-zerotier/Makefile"
       if grep -q '\.\./\.\./luci\.mk' "$PKG_DIR/luci-app-zerotier/Makefile"; then
         echo "::error::luci-app-zerotier Makefile 里的 ../../luci.mk 替换失败"
         exit 1
