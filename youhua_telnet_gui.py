@@ -1,0 +1,551 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""
+友华光猫 Telnet 运维助手  ——  图形界面版
+支持 PT1570-R10（联通固件）/ PT1500-H01（电信固件），均为 RTL9617C 平台。
+
+功能：
+  · 开启临时 Telnet（重启后失效）
+  · 固化 Telnet 服务（重启后保持）
+  · 恢复出厂设置（仅撤销 Telnet 相关改动，不影响宽带业务与光口注册）
+  · 凭据速查（各机型 Web 超密 / Telnet 账号 / 提权密码 / CGI 入口）
+
+说明：所有网络操作在后台线程执行，日志经队列回传主线程，界面不卡顿。
+"""
+import os, sys, time, re, socket, queue, threading, urllib.request, urllib.parse
+import http.cookiejar, base64
+import tkinter as tk
+from tkinter import ttk, messagebox, scrolledtext
+
+# ============================ 机型配置 ============================
+MODELS = {
+    'r10': {
+        'name': 'PT1570-R10', 'carrier': '中国联通', 'platform': 'RTL9617C · 4GE',
+        'host': '192.168.1.1',
+        'web_user': 'CUAdmin', 'web_pass': 'CUAdmin',
+        'telnet_user': 'yhtcAdmin', 'telnet_pass': 'Cuc@YHfw', 'su_pass': 'CUAdmin',
+        'persist': 'config_xml',
+        'config_file': '/var/config/config.xml',
+        'persist_fields': ['MIB_TELNET_ENABLE', 'PROVINCE_TELNETCLI_ENABLE'],
+        'backup_file': '/var/config/config.xml.pre_telnet_perm',
+        'cgi': '—（本机走 Web 后台）',
+    },
+    'h01': {
+        'name': 'PT1500-H01', 'carrier': '中国电信', 'platform': 'RTL9617C · 2.5G',
+        'host': '192.168.1.1',
+        'cgi_paths': [
+            'http://192.168.1.1:8080/cgi-bin/abcdidfope94e0934jiewru8ew414.cgi',
+            'http://192.168.1.1/cgi-bin/abcdidfope94e0934jiewru8ew414.cgi',
+        ],
+        'telnet_user': 'admin', 'telnet_pass': 'TeleCom_1234', 'su_pass': 'TeleCom_a6c3b2',
+        'persist': 'autostart',
+        'autostart_dir': '/opt/upt/apps',
+        'autostart_file': '/opt/upt/apps/yhdiag',
+        'cgi': 'http://192.168.1.1:8080/cgi-bin/abcdidfope94e0934jiewru8ew414.cgi',
+    },
+}
+BASE = 'http://192.168.1.1'
+
+# 配色（企业蓝）
+C_HEADER = '#1A56DB'
+C_HEADER_D = '#163F9E'
+C_ACCENT = '#2563EB'
+C_OK = '#059669'
+C_WARN = '#DC2626'
+C_BG = '#F3F4F6'
+C_CARD = '#FFFFFF'
+C_TEXT = '#1F2937'
+C_MUTED = '#6B7280'
+C_LINE = '#E5E7EB'
+FONT = 'Microsoft YaHei UI'
+
+
+# ============================ 网络工具 ============================
+def port_open(host, port=23, timeout=2):
+    s = socket.socket(); s.settimeout(timeout)
+    try:
+        s.connect((host, port)); return True
+    except Exception:
+        return False
+    finally:
+        s.close()
+
+
+def http_get(url, timeout=6):
+    try:
+        req = urllib.request.Request(url, headers={'User-Agent': 'Mozilla/5.0'})
+        with urllib.request.urlopen(req, timeout=timeout) as r:
+            return r.status, r.read().decode('utf-8', 'replace'), r.url
+    except Exception as e:
+        return None, '', repr(e)
+
+
+def detect_model():
+    if port_open('192.168.1.1', 8080):
+        return 'h01'
+    st, body, _ = http_get(BASE + '/admin/login_admin.asp', timeout=6)
+    if st == 200 and ('postTableEncrypt' in body or 'Unicom' in body):
+        return 'r10'
+    return None
+
+
+def clean(x):
+    x = re.sub(rb'\xff[\xfb\xfc\xfd\xfe][\x00-\xff]', b'', x)
+    x = re.sub(rb'\x1b\[[0-9;]*[A-Za-z]', b'', x)
+    return re.sub(rb'[^\x20-\x7e\n\r]', b'', x).decode('utf-8', 'replace')
+
+
+class Telnet:
+    def __init__(self, host, user, passwd, timeout=15):
+        self.s = socket.create_connection((host, 23), timeout=timeout)
+        self.s.settimeout(1)
+        self.user, self.passwd = user, passwd
+
+    def pump(self, t=1.0):
+        end = time.time() + t; out = b''
+        while time.time() < end:
+            self.s.settimeout(max(0.05, min(0.25, end - time.time())))
+            try:
+                d = self.s.recv(65536)
+                if d: out += d
+            except Exception:
+                pass
+        return clean(out)
+
+    def send(self, cmd, t=1.0):
+        self.s.sendall((cmd + '\n').encode()); time.sleep(0.15)
+        return self.pump(t)
+
+    def login(self):
+        self.pump(1.2); self.send(self.user, 0.7); self.send(self.passwd, 0.9)
+
+    def root(self, su_pass):
+        self.send('su', 0.7); self.send(su_pass, 1.0)
+        return 'uid=0(root)' in self.send('id', 1.0)
+
+    def close(self):
+        try: self.s.close()
+        except Exception: pass
+
+
+def get_root(cfg, log):
+    if not port_open(cfg['host']):
+        log('[错误] Telnet 端口未开放，请先执行「开启临时 Telnet」。', 'err'); return None
+    log('正在建立 Telnet 会话…')
+    t = Telnet(cfg['host'], cfg['telnet_user'], cfg['telnet_pass'])
+    t.login()
+    log('正在提权至管理员…')
+    if not t.root(cfg['su_pass']):
+        log('[错误] 提权失败：提权密码有误，或触发了连续错误锁定（请等待 60 秒后重试）。', 'err')
+        t.close(); return None
+    log('[成功] 已获取管理员权限。', 'ok')
+    return t
+
+
+def _csum(s):
+    c = 0
+    for i in range(0, len(s), 4):
+        ch = s[i:i+4]
+        if len(ch) == 4:
+            c += (ord(ch[0]) << 24) + (ord(ch[1]) << 16) + (ord(ch[2]) << 8) + ord(ch[3])
+        else:
+            for j, x in enumerate(ch):
+                c += (ord(x) << (24 - 8 * j))
+    c = (c & 0xffff) + (c >> 16)
+    return (~(c & 0xffff)) & 0xffff
+
+
+def _ef(v):
+    v = urllib.parse.quote(v, safe='')
+    for a, b in [('!', '%21'), ("'", '%27'), ('(', '%28'), (')', '%29'), ('~', '%7E'), ('%20', '+')]:
+        v = v.replace(a, b)
+    return v
+
+
+def r10_web_login(op, user, pwd):
+    html = op.open(BASE + '/admin/login_admin.asp', timeout=8).read().decode('utf-8', 'replace')
+    m = re.search(r"name='csrftoken' value='([^']+)'", html)
+    tok = m.group(1) if m else ''
+    p = base64.b64encode(pwd.encode()).decode()
+    fields = [('psd1', p), ('psd', p), ('username', user), ('submit.htm?login_admin.asp', 'Send')]
+    flag = _csum(''.join('%s=%s&' % (n, _ef(v)) for n, v in fields))
+    data = {'psd1': p, 'psd': p, 'username': user, 'submit.htm?login_admin.asp': 'Send',
+            'postSecurityFlag': str(flag), 'csrftoken': tok}
+    req = urllib.request.Request(BASE + '/boaform/admin/formLogin', data=urllib.parse.urlencode(data).encode(),
+        headers={'Content-Type': 'application/x-www-form-urlencoded', 'Referer': BASE + '/admin/login_admin.asp'})
+    r = op.open(req, timeout=8); out = r.read(2000).decode('utf-8', 'replace')
+    return '密码错误' not in out
+
+
+def r10_web_form(op, telneten):
+    v = op.open(BASE + '/bd/vermod.asp', timeout=8).read().decode('utf-8', 'replace')
+    tok = re.search(r"name='csrftoken' value='([^']+)'", v).group(1)
+    fields = [('telneten', str(telneten)), ('submit-url', '/bd/vermod.asp')]
+    flag = _csum(''.join('%s=%s&' % (n, _ef(val)) for n, val in fields))
+    data = {'telneten': str(telneten), 'submit-url': '/bd/vermod.asp',
+            'postSecurityFlag': str(flag), 'csrftoken': tok}
+    req = urllib.request.Request(BASE + '/boaform/formTelnetEnable', data=urllib.parse.urlencode(data).encode(),
+        headers={'Content-Type': 'application/x-www-form-urlencoded', 'Referer': BASE + '/bd/vermod.asp'})
+    try: op.open(req, timeout=8).read(1000)
+    except Exception: pass
+
+
+def r10_session():
+    cj = http.cookiejar.CookieJar()
+    return urllib.request.build_opener(urllib.request.HTTPCookieProcessor(cj))
+
+
+# ============================ 业务动作 ============================
+def act_open(cfg, log, model):
+    log('【开启临时 Telnet】开始，机型：%s' % cfg['name'])
+    if model == 'r10':
+        op = r10_session()
+        log('正在通过管理后台认证…')
+        if not r10_web_login(op, cfg['web_user'], cfg['web_pass']):
+            log('[错误] 管理后台认证失败，请确认超密。', 'err'); return
+        log('正在提交临时开启指令…')
+        r10_web_form(op, 1)
+    else:
+        log('正在触发隐藏服务入口…')
+        ok = None
+        for url in cfg['cgi_paths']:
+            st, _, _ = http_get(url, timeout=8)
+            if st == 200: ok = url; break
+        if not ok:
+            log('[错误] 所有入口均访问失败，请确认设备在线。', 'err'); return
+        log('入口触发成功。', 'ok')
+    time.sleep(1)
+    state = port_open(cfg['host'])
+    log(('[成功] Telnet 服务已开启，端口 23 可用（重启后失效）。' if state else '[警告] 端口 23 暂未开放，请稍后重试。'),
+        'ok' if state else 'warn')
+
+
+def act_persist(cfg, log, model):
+    log('【固化 Telnet 服务】开始，机型：%s' % cfg['name'])
+    t = get_root(cfg, log)
+    if not t: return
+    if model == 'r10':
+        cf, bak = cfg['config_file'], cfg['backup_file']
+        log('正在备份原始配置…')
+        t.send('cp -f %s %s && echo BACKUP_OK' % (cf, bak), 1.5)
+        log('正在写入持久化开关…')
+        for fld in cfg['persist_fields']:
+            cmd = "sed -i 's/Name=\\\"%s\\\" Value=\\\"0\\\"/Name=\\\"%s\\\" Value=\\\"1\\\"/' %s" % (fld, fld, cf)
+            t.send(cmd, 1.2)
+        after = t.send('grep -inE "MIB_TELNET_ENABLE|PROVINCE_TELNETCLI_ENABLE" %s' % cf, 2.0)
+        t.send('sync && echo SYNC_OK', 1.2); t.close()
+        ok = all(('%s" Value="1"' % f) in after for f in cfg['persist_fields'])
+        log(('[成功] 持久化开关已写入。' if ok else '[错误] 写入校验未通过，请检查日志。'), 'ok' if ok else 'err')
+        log('提示：重启设备后固化设置生效。')
+    else:
+        adir, afile, cgi0 = cfg['autostart_dir'], cfg['autostart_file'], cfg['cgi_paths'][0]
+        w = t.send('command -v wget || ls /bin/wget /usr/bin/wget 2>/dev/null', 1.2)
+        if 'wget' not in w:
+            log('[警告] 未检测到 wget，固化脚本可能无法生效。', 'warn')
+        lines = [
+            '#!/bin/sh',
+            '# telnet autostart by WorkBuddy',
+            "(sleep 20; for i in 1 2 3 4 5 6 7 8; do wget -q -O /dev/null '%s' 2>/dev/null && break; sleep 10; done)" % cgi0,
+            'if [ -x /bin/yhdiag_orig ]; then',
+            '  /bin/yhdiag_orig &',
+            'elif [ -x /bin/yhdiag ]; then',
+            '  /bin/yhdiag &',
+            'fi',
+            'exit 0',
+        ]
+        log('正在写入开机自启脚本…')
+        t.send('mkdir -p %s' % adir)
+        t.send('[ -f %s ] && cp %s %s.bak' % (afile, afile, afile))
+        t.send(': > %s' % afile)
+        for line in lines:
+            esc = line.replace('\\', '\\\\').replace('"', '\\"').replace('$', '\\$')
+            t.send('echo "%s" >> %s' % (esc, afile))
+        t.send('chmod +x %s' % afile)
+        chk = t.send('ls -l %s' % afile, 1.2); t.close()
+        ok = afile.split('/')[-1] in chk
+        log(('[成功] 开机自启脚本已写入。' if ok else '[错误] 写入校验未通过。'), 'ok' if ok else 'err')
+        log('提示：重启设备后固化设置生效。请勿在设备上执行 killall telnetd。')
+
+
+def act_restore(cfg, log, model):
+    log('【恢复出厂设置】开始（仅恢复 Telnet 相关设置）…')
+    t = get_root(cfg, log)
+    if not t: return
+    if model == 'r10':
+        cf, bak = cfg['config_file'], cfg['backup_file']
+        log('正在还原 Telnet 持久化开关…')
+        has_bak = 'No such file' not in t.send('ls -l %s' % bak, 1.2)
+        if has_bak:
+            t.send('cp -f %s %s && echo RESTORE_OK' % (bak, cf), 1.5)
+            log('已从备份还原原始配置。', 'ok')
+        else:
+            for fld in cfg['persist_fields']:
+                cmd = "sed -i 's/Name=\\\"%s\\\" Value=\\\"1\\\"/Name=\\\"%s\\\" Value=\\\"0\\\"/' %s" % (fld, fld, cf)
+                t.send(cmd, 1.2)
+            log('未找到备份，已将持久化开关复位为关闭。', 'warn')
+        t.send('sync && echo SYNC_OK', 1.2)
+        log('正在关闭当前 Telnet 服务…')
+        op = r10_session()
+        if r10_web_login(op, cfg['web_user'], cfg['web_pass']):
+            r10_web_form(op, 0)
+        t.close()
+        log('[成功] 已恢复出厂 Telnet 设置。重启设备后完全生效。', 'ok')
+    else:
+        afile = cfg['autostart_file']
+        log('正在移除开机自启脚本…')
+        t.send('[ -f %s.bak ] && cp -f %s.bak %s && rm -f %s.bak && echo RESTORED' % (afile, afile, afile, afile), 1.5)
+        t.send('rm -f %s && echo REMOVED' % afile, 1.2)
+        chk = t.send('ls -l %s 2>/dev/null || echo GONE' % afile, 1.2)
+        t.close()
+        ok = 'GONE' in chk
+        log(('[成功] 开机自启脚本已清除。' if ok else '[警告] 请检查脚本是否仍存在。'), 'ok' if ok else 'warn')
+        log('提示：重启设备后，Telnet 将恢复为出厂关闭状态。')
+
+
+def act_status(cfg, log, model):
+    log('【状态检测】机型：%s · 地址：%s' % (cfg['name'], cfg['host']))
+    log('端口 23：%s' % ('开放（Telnet 已开启）' if port_open(cfg['host']) else '未开放'))
+    if model == 'h01':
+        log('入口 8080：%s' % ('可用' if port_open(cfg['host'], 8080) else '不可用'))
+
+
+# ============================ 图形界面 ============================
+class App:
+    def __init__(self, root):
+        self.root = root
+        self.model = 'r10'
+        self.q = queue.Queue()
+        self.busy = False
+        root.title('友华光猫 Telnet 运维助手')
+        root.geometry('1000x720')
+        root.minsize(940, 680)
+        root.configure(bg=C_BG)
+        self._build()
+        self._poll()
+        threading.Thread(target=self._boot_detect, daemon=True).start()
+
+    # ---- 界面构建 ----
+    def _build(self):
+        # 顶部品牌栏
+        hd = tk.Frame(self.root, bg=C_HEADER, height=88)
+        hd.pack(fill='x', side='top')
+        hd.pack_propagate(False)
+        logo = tk.Frame(hd, bg=C_HEADER_D, width=52, height=52)
+        logo.pack(side='left', padx=(22, 14), pady=18)
+        logo.pack_propagate(False)
+        tk.Label(logo, text='YH', fg='white', bg=C_HEADER_D,
+                 font=(FONT, 17, 'bold')).place(relx=0.5, rely=0.5, anchor='center')
+        tt = tk.Frame(hd, bg=C_HEADER)
+        tt.pack(side='left', pady=16)
+        tk.Label(tt, text='友华光猫 Telnet 运维助手', fg='white', bg=C_HEADER,
+                 font=(FONT, 18, 'bold')).pack(anchor='w')
+        tk.Label(tt, text='PT1570-R10 / PT1500-H01  ·  RTL9617C 平台  ·  企业级运维工具',
+                 fg='#C7D7F5', bg=C_HEADER, font=(FONT, 10)).pack(anchor='w', pady=(3, 0))
+        tk.Label(hd, text='v1.0', fg='#C7D7F5', bg=C_HEADER,
+                 font=(FONT, 10)).pack(side='right', padx=24)
+
+        # 主体
+        body = tk.Frame(self.root, bg=C_BG)
+        body.pack(fill='both', expand=True, padx=20, pady=18)
+
+        left = tk.Frame(body, bg=C_BG)
+        left.pack(side='left', fill='both', expand=True)
+        right = tk.Frame(body, bg=C_BG, width=300)
+        right.pack(side='right', fill='y', padx=(18, 0))
+        right.pack_propagate(False)
+
+        # 机型卡片
+        dev = self._card(left, '设备选择', '')
+        dev.pack(fill='x', pady=(0, 14))
+        self.model_var = tk.StringVar(value='r10')
+        row = tk.Frame(dev, bg=C_CARD); row.pack(fill='x', padx=16, pady=(4, 14))
+        self.rb = {}
+        for key in ('r10', 'h01'):
+            m = MODELS[key]
+            rb = tk.Radiobutton(row, text='  %s  ·  %s' % (m['name'], m['carrier']),
+                                variable=self.model_var, value=key, command=self._on_model,
+                                bg=C_CARD, fg=C_TEXT, activebackground=C_CARD,
+                                selectcolor=C_CARD, font=(FONT, 11, 'bold'), anchor='w')
+            rb.pack(side='left', padx=(0, 26))
+            self.rb[key] = rb
+        self.dev_info = tk.Label(dev, text='', bg=C_CARD, fg=C_MUTED, font=(FONT, 10), anchor='w')
+        self.dev_info.pack(fill='x', padx=16, pady=(0, 14))
+
+        # 功能卡片
+        ops = self._card(left, '运维操作', '选择操作后将在设备端执行，请保持网络连通')
+        ops.pack(fill='x', pady=(0, 14))
+        obtn = tk.Frame(ops, bg=C_CARD); obtn.pack(fill='x', padx=16, pady=(4, 16))
+        self.btn_open = self._opbtn(obtn, '①', '开启临时 Telnet', '立即开启，设备重启后失效', C_ACCENT,
+                                    lambda: self._run('临时开启', act_open, False))
+        self.btn_persist = self._opbtn(obtn, '②', '固化 Telnet 服务', '写入持久配置，重启后仍保持', C_OK,
+                                       lambda: self._run('固化服务', act_persist, False))
+        self.btn_restore = self._opbtn(obtn, '③', '恢复出厂设置', '仅撤销 Telnet 改动，不影响宽带业务', C_WARN,
+                                       lambda: self._run('恢复出厂', act_restore, True))
+        for b in (self.btn_open, self.btn_persist, self.btn_restore):
+            b.pack(fill='x', pady=5)
+
+        # 日志卡片
+        logc = self._card(left, '操作日志', '')
+        logc.pack(fill='both', expand=True)
+        self.logbox = scrolledtext.ScrolledText(logc, bg='#FBFCFE', fg=C_TEXT,
+                                                font=('Consolas', 10), relief='flat',
+                                                wrap='word', padx=10, pady=8)
+        self.logbox.pack(fill='both', expand=True, padx=14, pady=(4, 14))
+        self.logbox.configure(state='disabled')
+        for tag, col in [('ok', C_OK), ('err', C_WARN), ('warn', '#B45309'), ('info', C_MUTED)]:
+            self.logbox.tag_configure(tag, foreground=col)
+
+        # 右侧凭据速查
+        cred = self._card(right, '凭据速查', '当前机型')
+        cred.pack(fill='both', expand=True)
+        self.cred_body = tk.Frame(cred, bg=C_CARD)
+        self.cred_body.pack(fill='both', expand=True, padx=14, pady=(4, 14))
+        tk.Button(cred, text='刷新状态', bg=C_HEADER, fg='white', relief='flat',
+                  font=(FONT, 10), cursor='hand2', command=lambda: self._run('状态检测', act_status, False)).pack(
+                  fill='x', padx=14, pady=(0, 14))
+
+        # 底部状态栏
+        bar = tk.Frame(self.root, bg='#E8EDF5', height=28)
+        bar.pack(fill='x', side='bottom')
+        self.status = tk.Label(bar, text='就绪', bg='#E8EDF5', fg=C_MUTED, font=(FONT, 9), anchor='w')
+        self.status.pack(side='left', padx=16)
+        tk.Label(bar, text='⚠ 请勿在设备上执行 killall telnetd', bg='#E8EDF5', fg='#B45309',
+                 font=(FONT, 9)).pack(side='right', padx=16)
+
+        self._refresh_cred()
+
+    def _card(self, parent, title, subtitle):
+        f = tk.Frame(parent, bg=C_CARD, highlightbackground=C_LINE, highlightthickness=1)
+        h = tk.Frame(f, bg=C_CARD); h.pack(fill='x', padx=16, pady=(14, 0))
+        tk.Label(h, text=title, bg=C_CARD, fg=C_TEXT, font=(FONT, 12, 'bold')).pack(anchor='w')
+        if subtitle:
+            tk.Label(h, text=subtitle, bg=C_CARD, fg=C_MUTED, font=(FONT, 9)).pack(anchor='w', pady=(2, 0))
+        return f
+
+    def _opbtn(self, parent, icon, title, desc, color, cmd):
+        b = tk.Button(parent, bg=color, fg='white', relief='flat', cursor='hand2',
+                      activebackground=color, command=cmd, anchor='w')
+        inner = tk.Frame(b, bg=color)
+        tk.Label(inner, text=icon, bg=color, fg='white', font=(FONT, 20, 'bold')).pack(side='left', padx=(14, 12))
+        t = tk.Frame(inner, bg=color)
+        tk.Label(t, text=title, bg=color, fg='white', font=(FONT, 12, 'bold')).pack(anchor='w')
+        tk.Label(t, text=desc, bg=color, fg='#E6EEFF', font=(FONT, 9)).pack(anchor='w', pady=(2, 0))
+        t.pack(side='left', pady=10)
+        inner.pack(fill='x')
+        return b
+
+    def _refresh_cred(self):
+        for w in self.cred_body.winfo_children():
+            w.destroy()
+        m = MODELS[self.model]
+        self.dev_info.configure(text='%s  ·  %s  ·  管理地址 %s' % (m['carrier'], m['platform'], m['host']))
+        rows = []
+        if self.model == 'r10':
+            rows = [
+                ('管理后台', 'CUAdmin / CUAdmin'),
+                ('Web 超密', 'CUAdmin'),
+                ('Telnet 账号', 'yhtcAdmin / Cuc@YHfw'),
+                ('提权密码', 'CUAdmin'),
+                ('CGI 入口', '—（走 Web 后台）'),
+            ]
+        else:
+            rows = [
+                ('Telnet 账号', 'admin / TeleCom_1234'),
+                ('提权密码', 'TeleCom_a6c3b2'),
+                ('隐藏 CGI 入口', '192.168.1.1:8080/cgi-bin/…414.cgi'),
+                ('管理后台', '（电信固件，无 CUAdmin）'),
+            ]
+        for label, val in rows:
+            r = tk.Frame(self.cred_body, bg=C_CARD)
+            r.pack(fill='x', pady=5)
+            tk.Label(r, text=label, bg=C_CARD, fg=C_MUTED, font=(FONT, 9), width=12, anchor='w').pack(side='left')
+            v = tk.Label(r, text=val, bg='#F3F6FB', fg=C_TEXT, font=(FONT, 9), anchor='w', padx=6, pady=3)
+            v.pack(side='left', fill='x', expand=True)
+            v.bind('<Button-1>', lambda e, x=val: self._copy(x))
+        tk.Label(self.cred_body, text='点击任意凭据可复制', bg=C_CARD, fg=C_MUTED,
+                 font=(FONT, 8)).pack(anchor='w', pady=(10, 0))
+
+    def _copy(self, val):
+        try:
+            self.root.clipboard_clear(); self.root.clipboard_append(val)
+            self.status.configure(text='已复制：%s' % val)
+        except Exception:
+            pass
+
+    def _on_model(self):
+        self.model = self.model_var.get()
+        self._refresh_cred()
+        self._log('已切换机型：%s' % MODELS[self.model]['name'], 'info')
+
+    # ---- 日志与任务 ----
+    def _log(self, msg, level='info'):
+        self.q.put(('log', msg, level))
+
+    def _poll(self):
+        try:
+            while True:
+                kind, a, b = self.q.get_nowait()
+                if kind == 'log':
+                    ts = time.strftime('%H:%M:%S')
+                    self.logbox.configure(state='normal')
+                    self.logbox.insert('end', '[%s] %s\n' % (ts, a), b)
+                    self.logbox.see('end')
+                    self.logbox.configure(state='disabled')
+                elif kind == 'done':
+                    self.busy = False
+                    self.status.configure(text=a)
+                    for btn in (self.btn_open, self.btn_persist, self.btn_restore):
+                        btn.configure(state='normal')
+                elif kind == 'model':
+                    self.model = a
+                    self.model_var.set(a)
+                    self._refresh_cred()
+        except queue.Empty:
+            pass
+        self.root.after(120, self._poll)
+
+    def _boot_detect(self):
+        self._log('正在识别当前连接的设备…', 'info')
+        m = detect_model()
+        if m:
+            self.q.put(('model', m, ''))
+            self._log('识别成功：%s。凭据速查已同步。' % MODELS[m]['name'], 'ok')
+        else:
+            self._log('未能自动识别设备，请手动选择机型。', 'warn')
+
+    def _run(self, title, action, confirm):
+        if self.busy:
+            messagebox.showinfo('提示', '当前有操作正在进行，请稍候。'); return
+        if confirm:
+            if not messagebox.askyesno('请确认',
+                    '确定要执行「%s」吗？\n\n本操作仅恢复 Telnet 相关设置，'
+                    '不会修改宽带账号、光口注册等业务配置。' % title):
+                return
+        self.busy = True
+        self.status.configure(text='正在执行：%s …' % title)
+        for btn in (self.btn_open, self.btn_persist, self.btn_restore):
+            btn.configure(state='disable')
+        cfg = MODELS[self.model]
+
+        def worker():
+            try:
+                action(cfg, self._log, self.model)
+            except Exception as e:
+                self._log('[异常] %s' % e, 'err')
+            self.q.put(('done', '操作结束：%s' % title, ''))
+
+        threading.Thread(target=worker, daemon=True).start()
+
+
+def main():
+    root = tk.Tk()
+    try:
+        root.call('tk', 'scaling', 1.0)
+    except Exception:
+        pass
+    App(root)
+    root.mainloop()
+
+
+if __name__ == '__main__':
+    main()
