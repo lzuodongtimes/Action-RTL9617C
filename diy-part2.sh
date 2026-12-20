@@ -3,8 +3,9 @@
 # DIY script part 2（.config 加载之后运行，cwd = openwrt 根目录）
 #   1) 默认时区 Asia/Shanghai (CST-8)
 #   2) 若带了 files/www/iptv.m3u8 则校验（本仓库默认不带）
+#   3) 隐藏 系统 → 插件（admin/system/plugins）内置 Plugins 菜单
 #
-# 除下面这两项，其余保持上游默认：不改 LAN 地址、不改主机名、不改主题、不加版本后缀。
+# 除下面这几项，其余保持上游默认：不改 LAN 地址、不改主机名、不改主题、不加版本后缀。
 set -euo pipefail
 echo "=========================================="
 echo "默认值定制：时区 (diy-part2.sh)"
@@ -17,6 +18,36 @@ if [ -f "$CFG" ]; then
   echo "✅ config_generate 默认时区 -> CST-8 / Asia/Shanghai"
 else
   echo "::warning::未找到 $CFG，跳过默认值修改"
+fi
+
+# ---------------------------------------------------------------
+# 隐藏 系统 → 插件（admin/system/plugins，上游 luci-mod-system 内置
+# “Plugins”页）：该页在本固件没有注册任何插件，在实机上还会卡在
+# “加载视图中…”。从 luci feed 的 menu.d 里删掉该条目，侧边栏不再显示；
+# 安装/卸载软件包仍走“软件包”页，不受影响。
+# ---------------------------------------------------------------
+PLUGIN_MENU_KEY="admin/system/plugins"
+MENU_FILES="$(grep -rl --include='*.json' \"$PLUGIN_MENU_KEY\" feeds package 2>/dev/null || true)"
+if [ -n "$MENU_FILES" ]; then
+  while IFS= read -r f; do
+    [ -n "$f" ] || continue
+    python3 - "$f" "$PLUGIN_MENU_KEY" <<'PY'
+import json, sys
+path, key = sys.argv[1], sys.argv[2]
+with open(path, encoding="utf-8") as fh:
+    data = json.load(fh)
+if key in data:
+    del data[key]
+    with open(path, "w", encoding="utf-8") as fh:
+        json.dump(data, fh, ensure_ascii=False, indent="\t")
+        fh.write("\n")
+    print(f"✅ 已移除菜单条目 {key}: {path}")
+else:
+    print(f"ℹ️ {path} 不含 {key}，跳过")
+PY
+  done <<< "$MENU_FILES"
+else
+  echo "ℹ️ 未找到定义 $PLUGIN_MENU_KEY 的 menu.d 文件（上游结构可能已变）"
 fi
 
 IPTV="files/www/iptv.m3u8"
