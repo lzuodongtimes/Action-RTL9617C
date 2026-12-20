@@ -123,6 +123,35 @@ if [ "$USES_IMMORTAL_LUCI" != "true" ]; then
   fi
 fi
 
+# ---------------------------------------------------------------
+# 修复 OpenWrt 编译失败：rtl9617c-pon-control 的 OMCI Rust 静态库
+# （error[E0463]: can't find crate for `core`，target aarch64-unknown-linux-musl）。
+#
+# OpenWrt 主树会顺带构建 tools/rust host 工具链，在
+# staging_dir/host/bin 落下一套只含 host 目标的 cargo/rustc；feed
+# Makefile 的 cargo 探测顺序把 staging host cargo 排在 rustup cargo
+# 之前，于是选中了这套缺 musl 目标 std 的工具链。Build/Compile 里的
+# `rustup target add` 只写 rustup 工具链 sysroot，补不到 staging host
+# rustc 的 sysroot，故仍报 E0463。这里把探测顺序改为：优先 rustup
+# cargo（$HOME/.cargo/bin，build-env 已装好 musl target std），再回退
+# staging host cargo；与 ImmortalWrt 侧的成功路径一致。
+# ---------------------------------------------------------------
+PON_CTRL_MK="/workdir/packages-src/rtl9617c-pon-control/Makefile"
+if [ -f "$PON_CTRL_MK" ]; then
+  PON_CONTENT="$(cat "$PON_CTRL_MK")"
+  PON_OLD='$(STAGING_DIR_HOSTPKG)/bin/cargo $(STAGING_DIR_HOST)/bin/cargo $(HOME)/.cargo/bin/cargo'
+  PON_NEW='$(HOME)/.cargo/bin/cargo $(STAGING_DIR_HOSTPKG)/bin/cargo $(STAGING_DIR_HOST)/bin/cargo'
+  if [[ "$PON_CONTENT" == *"$PON_OLD"* ]]; then
+    PON_CONTENT="${PON_CONTENT//$PON_OLD/$PON_NEW}"
+    printf '%s\n' "$PON_CONTENT" > "$PON_CTRL_MK"
+    echo "✅ pon-control Makefile：cargo 探测顺序已改为 rustup(\$HOME/.cargo/bin) 优先"
+  else
+    echo "ℹ️ pon-control Makefile 探测顺序结构有变或已调整，跳过"
+  fi
+else
+  echo "::warning::$PON_CTRL_MK 不存在，跳过 Rust cargo 顺序调整"
+fi
+
 echo "=========================================="
 echo "diy-part1.sh 完成"
 echo "=========================================="
