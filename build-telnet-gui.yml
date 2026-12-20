@@ -1,0 +1,100 @@
+# 友华光猫 Telnet 运维助手 —— Windows exe 编译
+# 源码：tools/youhua_telnet_gui.py（R10/H01 双机型，企业蓝 GUI）
+# 手动触发；PyInstaller 单文件打包（--onefile --windowed，无控制台黑框）；
+# 产物上传 Artifact，并可选发布到 Release（默认 tag: telnet-gui-latest，重复构建覆盖）。
+#
+# 使用：Actions 页选本 workflow → Run workflow。
+#   publish=true  同时发布到 Release（默认）；false 只上传 Artifact。
+#   release_tag   发布到的 Release tag。
+#
+name: Build Telnet GUI (Windows exe)
+
+on:
+  workflow_dispatch:
+    inputs:
+      publish:
+        description: '发布到 Release（默认发布）'
+        required: true
+        default: 'true'
+        type: choice
+        options:
+          - 'true'
+          - 'false'
+      release_tag:
+        description: 'Release tag（默认 telnet-gui-latest，重复构建覆盖）'
+        required: false
+        default: 'telnet-gui-latest'
+
+permissions:
+  contents: write
+  actions: write
+
+env:
+  TZ: Asia/Shanghai
+  PYTHON_VERSION: '3.11'
+  EXE_NAME: YouhuaTelnetTool
+
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      # Windows 官方 Python 自带 tkinter，无需额外安装 tcl/tk
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+
+      - name: 校验源码与环境
+        run: |
+          python -c "import sys, tkinter; print('Python', sys.version.split()[0], '| Tk', tkinter.TkVersion)"
+          if (-not (Test-Path "tools/youhua_telnet_gui.py")) { throw "缺少 tools/youhua_telnet_gui.py" }
+          python -m py_compile tools/youhua_telnet_gui.py
+          if ($LASTEXITCODE -ne 0) { throw "源码语法校验失败" }
+
+      - name: 安装 PyInstaller
+        run: python -m pip install --upgrade pip pyinstaller
+
+      - name: PyInstaller 编译单文件 exe
+        run: |
+          pyinstaller --noconfirm --clean --onefile --windowed `
+            --name $env:EXE_NAME `
+            --distpath dist `
+            --workpath build_tmp `
+            --specpath spec_tmp `
+            tools/youhua_telnet_gui.py
+          if ($LASTEXITCODE -ne 0) { throw "PyInstaller 编译失败" }
+          if (-not (Test-Path "dist/$env:EXE_NAME.exe")) { throw "未找到产物 dist/$env:EXE_NAME.exe" }
+
+      - name: 整理产物与校验和
+        run: |
+          New-Item -ItemType Directory -Force -Path release | Out-Null
+          Copy-Item "dist/$env:EXE_NAME.exe" "release/$env:EXE_NAME.exe"
+          $hash = (Get-FileHash "release/$env:EXE_NAME.exe" -Algorithm SHA256).Hash.ToLower()
+          $size = (Get-Item "release/$env:EXE_NAME.exe").Length
+          "sha256=$hash" | Out-File -Encoding utf8 release/README.txt
+          "size=$size bytes" | Out-File -Encoding utf8 -Append release/README.txt
+          "source=tools/youhua_telnet_gui.py" | Out-File -Encoding utf8 -Append release/README.txt
+          Get-ChildItem release | Format-Table Name,Length
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: YouhuaTelnetTool-windows-x64
+          path: release/*
+          if-no-files-found: error
+
+      - name: 发布到 Release
+        if: ${{ inputs.publish == 'true' }}
+        env:
+          GH_TOKEN: ${{ secrets.RELEASE_TOKEN || secrets.GITHUB_TOKEN }}
+          TAG: ${{ inputs.release_tag }}
+        run: |
+          $assets = @("release/$env:EXE_NAME.exe", "release/README.txt")
+          if (gh release view $env:TAG --repo $env:GITHUB_REPOSITORY 2>$null) {
+            gh release upload $env:TAG --repo $env:GITHUB_REPOSITORY --clobber $assets
+          } else {
+            gh release create $env:TAG --repo $env:GITHUB_REPOSITORY --target main `
+              --title "友华光猫 Telnet 运维助手 (Windows)" `
+              --notes "PT1570-R10 / PT1500-H01 双机型。下载 exe 直接运行，需与光猫同网段（192.168.1.8 直连）。" $assets
+          }
+          Write-Host "发布完成: https://github.com/$env:GITHUB_REPOSITORY/releases/tag/$env:TAG"
