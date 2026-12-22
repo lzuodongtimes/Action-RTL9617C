@@ -10,5 +10,7 @@ kmod-nft-fullcone
 kmod-nft-bridge
 kmod-nft-offload
 kmod-nf-flow
-# 桥接场景不需要把 L2 帧拉进 netfilter，装了反而伤上传带宽
-!kmod-br-netfilter
+#
+# 桥接场景不想让 L2 帧进 netfilter（会伤上传带宽）。这里不用 !kmod-br-netfilter
+# 硬闸门（防止被依赖偷偷拉回就红叉），而是在 diy-offload.sh 的 sysctl 里把
+# net.bridge.bridge-nf-call-* 全部置 0：模块在也生效，不在也无害。
