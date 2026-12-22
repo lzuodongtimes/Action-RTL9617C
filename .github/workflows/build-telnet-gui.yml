@@ -1,5 +1,5 @@
 # 友华光猫 Telnet 运维助手 —— Windows exe 编译
-# 源码：tools/youhua_telnet_gui.py（R10/H01 双机型，企业蓝 GUI）
+# 源码：tools/youhua_telnet_gui.py（R10/H01 双机型，与 ZTE 工具箱统一的浅色界面 + 整页滚动）
 # 手动触发；PyInstaller 单文件打包（--onefile --windowed，无控制台黑框）；
 # 产物上传 Artifact，并可选发布到 Release（默认 tag: telnet-gui-latest，重复构建覆盖）。
 #
@@ -65,6 +65,36 @@ jobs:
             tools/youhua_telnet_gui.py
           if ($LASTEXITCODE -ne 0) { throw "PyInstaller 编译失败" }
           if (-not (Test-Path "dist/$env:EXE_NAME.exe")) { throw "未找到产物 dist/$env:EXE_NAME.exe" }
+
+      - name: 渲染界面截图（真实渲染验证）
+        continue-on-error: true
+        run: |
+          python -m pip install pillow -q
+          @'
+          import sys, time
+          sys.path.insert(0, "tools")
+          import tkinter as tk
+          from PIL import ImageGrab
+          import youhua_telnet_gui as g
+          root = tk.Tk()
+          app = g.App(root)
+          root.update_idletasks(); root.update()
+          time.sleep(1.2)
+          root.update()
+          x, y = root.winfo_rootx(), root.winfo_rooty()
+          w, h = root.winfo_width(), root.winfo_height()
+          ImageGrab.grab(bbox=(x, y, x + w, y + h)).save("gui_preview.png")
+          print("saved screenshot", w, h)
+          root.destroy()
+          '@ | Out-File -Encoding utf8 shot.py
+          python shot.py
+          if (-not (Test-Path gui_preview.png)) { throw "未生成截图" }
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: gui-preview
+          path: gui_preview.png
+          if-no-files-found: warn
 
       - name: 整理产物与校验和
         run: |
