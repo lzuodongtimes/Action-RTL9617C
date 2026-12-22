@@ -4,9 +4,8 @@
 #   - Release 前缀独立：rtl9617c-openwrt-offload-
 #   - 配置：configs/rtl9617c.config + configs/rtl9617c-offload.config（增量）
 #   - 额外执行 diy-offload.sh：构建期闸门（64K 流表 / FE 卸载）+ 运行期卸载默认值
-# 编排在 .github/workflows/rtl9617c-pipeline.yml（可复用工作流）。
-#
-# 不自动跑：只在手动 Run workflow 时构建，避免抡 Actions 额度。
+# 每 6h 探测上游 HEAD：有更新且与上次 Release body 里的 upstream_sha/pk_sha 不同才编译；
+# 未变则 check 直接跳过（不占编译机）。与另外三条错峰：10 / 25 / 40 / 55。
 name: Build OpenWrt Offload (rtl9617c)
 
 on:
@@ -33,9 +32,9 @@ on:
         options:
           - 'true'
           - 'false'
-  # 需要定期跟随时取消下面两行注释（与另外两条 build 错峰）
-  # schedule:
-  #   - cron: '25 */12 * * *'
+  # 每 6 小时检测上游：有更新则自动编译，无变化跳过
+  schedule:
+    - cron: '25 */6 * * *'
 
 permissions:
   contents: write
@@ -58,3 +57,5 @@ jobs:
       config_delta: configs/rtl9617c-offload.config
       diy_p3: diy-offload.sh
       required_extra: .github/required-packages-offload.txt
+      # 关键：把真实的触发事件传给子流程，否则 schedule 会被当成手动触发每次都编
+      trigger_event: ${{ github.event_name }}
