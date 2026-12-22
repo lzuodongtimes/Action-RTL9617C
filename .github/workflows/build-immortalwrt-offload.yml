@@ -558,7 +558,16 @@ jobs:
           | sed -r 's/^CONFIG_TARGET_DEVICE_.*_DEVICE_(.*)=y$/\1/' \
           | paste -sd'+' - > DEVICE_NAME || true
         DN="$(cat DEVICE_NAME 2>/dev/null | tr -d '\r\n')"
+        DN="${DN#_}"
+        # 多机型时设备名拼起来会撑过 GitHub artifact 名的 256 字符上限，
+        # 所以多机型只留「方位_设备数」，单机型才用设备名。
+        DEVCNT=$(printf %s "$DN" | tr '+' '\n' | grep -c . || true)
+        if [ "${#DN}" -gt 60 ] || [ "${DEVCNT:-0}" -gt 1 ]; then
+          DN="${PROFILE}_${DEVCNT:-0}dev"
+          echo "多机型，artifact 名用缩写: ${DN}"
+        fi
         [ -n "${DN}" ] || DN="${PROFILE}"
+        if [ "${#DN}" -gt 60 ]; then DN="$(printf %s "$DN" | cut -c1-60)"; fi
         echo "DEVICE_NAME=_${DN}" >> "$GITHUB_ENV"
         echo "FILE_DATE=_$(date +"%Y%m%d%H%M")" >> "$GITHUB_ENV"
 
@@ -594,7 +603,7 @@ jobs:
       uses: actions/upload-artifact@v4
       if: steps.organize.outputs.status == 'success' && !cancelled()
       with:
-        name: ImmortalWrt-Offload_firmware${{ env.DEVICE_NAME }}${{ env.FILE_DATE }}
+        name: ImmortalWrt-Offload${{ env.DEVICE_NAME }}${{ env.FILE_DATE }}
         path: ${{ env.FIRMWARE }}
 
     - name: Generate release tag
