@@ -4,6 +4,7 @@
 #   1) 默认时区 Asia/Shanghai (CST-8)
 #   2) 若带了 files/www/iptv.m3u8 则校验（本仓库默认不带）
 #   3) 隐藏 系统 → 插件（admin/system/plugins）内置 Plugins 菜单
+#   4) 对齐 luci-app-wol 与 luci-base 的 HostHints 前端 API
 #
 # 除下面这几项，其余保持上游默认：不改 LAN 地址、不改主机名、不改主题、不加版本后缀。
 set -euo pipefail
@@ -27,7 +28,7 @@ fi
 # 安装/卸载软件包仍走“软件包”页，不受影响。
 # ---------------------------------------------------------------
 PLUGIN_MENU_KEY="admin/system/plugins"
-MENU_FILES="$(grep -rl --include='*.json' \"$PLUGIN_MENU_KEY\" feeds package 2>/dev/null || true)"
+MENU_FILES="$(grep -rl --include='*.json' "$PLUGIN_MENU_KEY" feeds package 2>/dev/null || true)"
 if [ -n "$MENU_FILES" ]; then
   while IFS= read -r f; do
     [ -n "$f" ] || continue
@@ -48,6 +49,27 @@ PY
   done <<< "$MENU_FILES"
 else
   echo "ℹ️ 未找到定义 $PLUGIN_MENU_KEY 的 menu.d 文件（上游结构可能已变）"
+fi
+
+# ---------------------------------------------------------------
+# luci-app-wol 前端 API 对齐：新版 wol.js 的 load() 调
+# network.fetchHostHints()，若同一份 luci feed 的 luci-base 里
+# network.js 还没提供该方法，实机打开“服务 → 网络唤醒”会直接报
+# TypeError: network.fetchHostHints is not a function。
+# 只在“调用方有、base 无”时把调用回退成 getHostHints()；
+# 两边都新（base 已有 fetchHostHints）则不动，不阻碍以后跟随上游。
+# ---------------------------------------------------------------
+WOL_JS="feeds/luci/applications/luci-app-wol/htdocs/luci-static/resources/view/wol.js"
+NET_JS="feeds/luci/modules/luci-base/htdocs/luci-static/resources/network.js"
+if [ -f "$WOL_JS" ] && [ -f "$NET_JS" ]; then
+  if grep -q 'network\.fetchHostHints(' "$WOL_JS" && ! grep -q 'fetchHostHints' "$NET_JS"; then
+    sed -i 's/network\.fetchHostHints()/network.getHostHints()/g' "$WOL_JS"
+    echo "✅ luci-app-wol: fetchHostHints -> getHostHints（luci-base 无该 API）"
+  else
+    echo "ℹ️ luci-app-wol / luci-base 的 HostHints API 已一致，跳过"
+  fi
+else
+  echo "ℹ️ 未找到 wol.js 或 network.js，跳过 HostHints 对齐"
 fi
 
 IPTV="files/www/iptv.m3u8"
