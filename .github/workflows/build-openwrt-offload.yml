@@ -1,0 +1,60 @@
+# RTL9617C OpenWrt offload 版（桥接/路由硬件卸载 + 64K 流表 + FullCone）
+#
+# 与 build-openwrt.yml 并行存在、互不影响：
+#   - Release 前缀独立：rtl9617c-openwrt-offload-
+#   - 配置：configs/rtl9617c.config + configs/rtl9617c-offload.config（增量）
+#   - 额外执行 diy-offload.sh：构建期闸门（64K 流表 / FE 卸载）+ 运行期卸载默认值
+# 编排在 .github/workflows/rtl9617c-pipeline.yml（可复用工作流）。
+#
+# 不自动跑：只在手动 Run workflow 时构建，避免抡 Actions 额度。
+name: Build OpenWrt Offload (rtl9617c)
+
+on:
+  workflow_dispatch:
+    inputs:
+      profile:
+        description: '机型（all=全部机型；也可填 rtl9617c 下任意 DEVICE 名）'
+        required: true
+        default: all
+        type: string
+      upload_release:
+        description: '发布到 Release'
+        required: true
+        default: 'true'
+        type: choice
+        options:
+          - 'true'
+          - 'false'
+      reuse_toolchain:
+        description: '复用工具链缓存（工具链没变就沿用，省 20~40 分钟）'
+        required: true
+        default: 'true'
+        type: choice
+        options:
+          - 'true'
+          - 'false'
+  # 需要定期跟随时取消下面两行注释（与另外两条 build 错峰）
+  # schedule:
+  #   - cron: '25 */12 * * *'
+
+permissions:
+  contents: write
+  actions: write
+
+concurrency:
+  group: build-openwrt-offload
+  cancel-in-progress: false
+
+jobs:
+  build:
+    uses: ./.github/workflows/rtl9617c-pipeline.yml
+    with:
+      source_repo: lyq1996/rtl9617c-openwrt
+      source_branch: refactor
+      release_prefix: rtl9617c-openwrt-offload-
+      profile: ${{ inputs.profile || 'all' }}
+      upload_release: ${{ inputs.upload_release || 'true' }}
+      reuse_toolchain: ${{ inputs.reuse_toolchain || 'true' }}
+      config_delta: configs/rtl9617c-offload.config
+      diy_p3: diy-offload.sh
+      required_extra: .github/required-packages-offload.txt
