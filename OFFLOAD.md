@@ -10,24 +10,18 @@
 | `build-openwrt-offload.yml` | `lyq1996/rtl9617c-openwrt@refactor` | `rtl9617c-openwrt-offload-` | `25 */6` |
 | `build-immortalwrt-offload.yml` | `crysister/rtl9617c-immortalwrt@master` | `rtl9617c-immortalwrt-offload-` | `55 */6` |
 
-节奏与原有两条完全一致（原有：`10 */6` / `40 */6`，四条错开 10/25/40/55）：
+两条都是**自包含**工作流：`check` → `prepare-source` → `build` 三个 job 内联在各自文件里，
+不依赖任何其他 workflow（不需要 `workflow_call`，也不需要额外的可复用流水线文件）。
+
+节奏与原有两条一致（原有：`10 */6` / `40 */6`，四条错开 10/25/40/55）：
 每 6 小时探测上游 HEAD，与上次 Release body 里的 `upstream_sha` / `pk_sha` 比对，
 **有变更才编，没变更 check 直接跳过**；也可以随时手动 Run workflow（手动一律编）。
+所以 `github.event_name` 直接可靠，不需要额外传事件。
 
-编排复用 `.github/workflows/rtl9617c-pipeline.yml`。
 原有 `build-openwrt.yml` / `build-immortalwrt.yml` **未改一行**，前缀、缓存、Release 清理全部隔离。
 
-### 一个容易踩的坑：`trigger_event`
-
-可复用工作流里的 `github.event_name` 不可靠（可能不是 `schedule`）。若直接用，
-定时轮询会退化成“每 6 小时都全量重编一次”。所以流水线加了一个 `trigger_event` 输入，
-由调用方传 `${{ github.event_name }}`，check 里以它为准：
-
-```bash
-EVENT="${TRIGGER_EVENT:-${{ github.event_name }}}"
-```
-
-传空了就当作手动触发（宁可多编一次，不能误跳）。
+维护提醒：这份编排现在共 4 份（原两条 + offload 两条）。流程本身改动（比如新增步骤、
+改缓存指纹）要四条同步改，否则会漂。
 
 ## 二、Release 里到底有什么
 
