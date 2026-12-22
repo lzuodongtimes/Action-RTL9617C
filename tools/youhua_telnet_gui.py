@@ -15,7 +15,7 @@
 import os, sys, time, re, socket, queue, threading, urllib.request, urllib.parse
 import http.cookiejar, base64
 import tkinter as tk
-from tkinter import ttk, messagebox, scrolledtext
+from tkinter import ttk, messagebox
 
 # ============================ 机型配置 ============================
 MODELS = {
@@ -309,69 +309,6 @@ def act_status(cfg, log, model):
         log('入口 8080：%s' % ('可用' if port_open(cfg['host'], 8080) else '不可用'))
 
 
-# ============================ 大厂风格按钮 ============================
-class ActionButton(tk.Frame):
-    """卡片式操作按钮：主操作 / 次要操作 / 危险操作三级视觉，支持 hover 与禁用态。
-    用 Frame 模拟按钮而非 tk.Button 内嵌控件，规避 Windows 下子控件吞掉点击事件的问题。"""
-    THEMES = {
-        'primary':   dict(bg=C_ACCENT,  fg='#FFFFFF', sub='#DBEAFE', hover='#1D4ED8', edge=C_ACCENT,  num='#1E40AF', numfg='#FFFFFF'),
-        'secondary': dict(bg='#FFFFFF', fg=C_TEXT,    sub=C_MUTED,  hover='#EFF6FF', edge='#BFDBFE', num='#DBEAFE', numfg=C_ACCENT),
-        'danger':    dict(bg='#FFFFFF', fg=C_WARN,    sub='#B91C1C', hover='#FEF2F2', edge='#FCA5A5', num='#FEE2E2', numfg=C_WARN),
-    }
-
-    def __init__(self, master, num, title, desc, style, command):
-        t = self.THEMES[style]
-        self.t = t; self.command = command; self.enabled = True
-        super().__init__(master, bg=t['bg'], highlightbackground=t['edge'],
-                         highlightthickness=1, cursor='hand2')
-        self.badge = tk.Frame(self, bg=t['num'], width=30, height=30)
-        self.badge.pack(side='left', padx=(12, 10), pady=12)
-        self.badge.pack_propagate(False)
-        self.badge_lbl = tk.Label(self.badge, text=num, bg=t['num'], fg=t['numfg'],
-                                  font=(FONT, 14, 'bold'))
-        self.badge_lbl.place(relx=0.5, rely=0.5, anchor='center')
-        self.txt = tk.Frame(self, bg=t['bg']); self.txt.pack(side='left', fill='x', expand=True, pady=10)
-        self.title_lbl = tk.Label(self.txt, text=title, bg=t['bg'], fg=t['fg'],
-                                  font=(FONT, 11, 'bold'), anchor='w')
-        self.title_lbl.pack(anchor='w')
-        self.desc_lbl = tk.Label(self.txt, text=desc, bg=t['bg'], fg=t['sub'],
-                                 font=(FONT, 8), anchor='w')
-        self.desc_lbl.pack(anchor='w', pady=(2, 0))
-        self._bind_all(self, '<Button-1>', self._on_click)
-        self._bind_all(self, '<Enter>', self._on_enter)
-        self._bind_all(self, '<Leave>', self._on_leave)
-
-    def _bind_all(self, w, seq, fn):
-        w.bind(seq, fn)
-        for c in w.winfo_children():
-            self._bind_all(c, seq, fn)
-
-    def _on_click(self, e):
-        if self.enabled: self.command()
-
-    def _on_enter(self, e):
-        if self.enabled: self._paint(self.t['hover'])
-
-    def _on_leave(self, e):
-        if self.enabled: self._paint(self.t['bg'])
-
-    def _paint(self, bg):
-        self.configure(bg=bg); self.txt.configure(bg=bg)
-        self.title_lbl.configure(bg=bg); self.desc_lbl.configure(bg=bg)
-
-    def set_enabled(self, on):
-        self.enabled = on
-        self.configure(cursor='hand2' if on else 'arrow')
-        if on:
-            self._paint(self.t['bg'])
-            self.title_lbl.configure(fg=self.t['fg']); self.desc_lbl.configure(fg=self.t['sub'])
-            self.badge.configure(bg=self.t['num']); self.badge_lbl.configure(bg=self.t['num'])
-        else:
-            self._paint('#F3F4F6')
-            self.title_lbl.configure(fg='#9CA3AF'); self.desc_lbl.configure(fg='#D1D5DB')
-            self.badge.configure(bg='#E5E7EB'); self.badge_lbl.configure(bg='#E5E7EB')
-
-
 # ============================ 图形界面 ============================
 class App:
     def __init__(self, root):
@@ -380,135 +317,220 @@ class App:
         self.q = queue.Queue()
         self.busy = False
         root.title('友华光猫 Telnet 运维助手')
-        # 自适应屏幕：窗口永远不超出可视区域，避免底部日志区被挤出屏幕
-        sw = root.winfo_screenwidth()
-        sh = root.winfo_screenheight()
-        win_w = min(1080, int(sw * 0.94))
-        win_h = min(780, int(sh * 0.88))
-        x = (sw - win_w) // 2
+        # 初始尺寸按屏幕可用高度收，剩下的靠右侧滚动条看（高分屏缩放时不再被裁掉）
+        sw, sh = root.winfo_screenwidth(), root.winfo_screenheight()
+        win_w = min(1000, max(820, sw - 160))
+        win_h = min(860, max(560, sh - 160))
+        x = max(0, (sw - win_w) // 2)
         y = max(0, (sh - win_h) // 2 - 30)
         root.geometry('%dx%d+%d+%d' % (win_w, win_h, x, y))
-        root.minsize(780, 580)
-        root.configure(bg=C_BG)
+        root.minsize(760, 480)
+        root.configure(bg='#FFFFFF')
+        self._style()
         self._build()
+        self._autosize()
         self._poll()
         threading.Thread(target=self._boot_detect, daemon=True).start()
 
     # ---- 界面构建 ----
+    def _style(self):
+        """与 ZTE 光猫工具箱同一套浅色 ttk 模板：白底 + 蓝色主色。
+        逐项 configure：个别主题不认某个选项时，只跳过它，不会整批报错导致控件发灰。
+        """
+        st = ttk.Style(self.root)
+        for name in ('clam', 'vista', 'default'):
+            try:
+                st.theme_use(name)
+                break
+            except Exception:
+                continue
+
+        F_N = (FONT, 10)
+        F_B = (FONT, 10, 'bold')
+
+        def one(style, opt, val):
+            try:
+                st.configure(style, **{opt: val})
+            except Exception:
+                pass
+
+        def many(style, pairs):
+            for opt, val in pairs.items():
+                one(style, opt, val)
+
+        def mapping(style, opt, states):
+            try:
+                st.map(style, **{opt: states})
+            except Exception:
+                pass
+
+        many('TFrame', {'background': C_CARD})
+        many('TLabel', {'background': C_CARD, 'foreground': C_TEXT, 'font': F_N})
+        many('TLabelframe', {'background': C_CARD, 'bordercolor': '#D0D7DE',
+                             'relief': 'groove', 'borderwidth': 1})
+        many('TLabelframe.Label', {'background': C_CARD, 'foreground': C_ACCENT, 'font': F_B})
+
+        many('TButton', {'font': F_N, 'padding': (10, 5), 'background': '#F6F8FA',
+                         'foreground': C_TEXT, 'bordercolor': '#D0D7DE',
+                         'relief': 'flat', 'focuscolor': '#F6F8FA'})
+        mapping('TButton', 'background', [('active', '#E9EDF2'), ('pressed', '#DDE3EA'),
+                                         ('disabled', '#F2F4F7')])
+        mapping('TButton', 'foreground', [('disabled', '#9AA4B0')])
+
+        many('Run.TButton', {'font': F_B, 'padding': (12, 6), 'background': C_ACCENT,
+                             'foreground': '#FFFFFF', 'bordercolor': C_ACCENT,
+                             'relief': 'flat', 'focuscolor': C_ACCENT})
+        mapping('Run.TButton', 'background', [('active', '#1D4ED8'), ('pressed', '#1447C7'),
+                                             ('disabled', '#B9C6E4')])
+        mapping('Run.TButton', 'foreground', [('disabled', '#EDF0F5')])
+
+        many('TEntry', {'fieldbackground': '#FFFFFF', 'foreground': C_TEXT,
+                        'bordercolor': '#D0D7DE', 'padding': (6, 4), 'insertcolor': C_ACCENT})
+        mapping('TEntry', 'bordercolor', [('focus', C_ACCENT)])
+        many('TRadiobutton', {'background': C_CARD, 'foreground': C_TEXT,
+                              'font': F_N, 'selectcolor': C_ACCENT})
+        mapping('TRadiobutton', 'background', [('active', C_CARD)])
+        many('Vertical.TScrollbar', {'background': '#F6F8FA', 'troughcolor': C_CARD,
+                                     'bordercolor': '#D0D7DE', 'arrowcolor': '#656D76'})
+
     def _build(self):
-        # 顶部品牌栏
-        hd = tk.Frame(self.root, bg=C_HEADER, height=82)
-        hd.pack(fill='x', side='top')
-        hd.pack_propagate(False)
-        logo = tk.Frame(hd, bg=C_HEADER_D, width=50, height=50)
-        logo.pack(side='left', padx=(22, 14), pady=16)
-        logo.pack_propagate(False)
-        tk.Label(logo, text='YH', fg='white', bg=C_HEADER_D,
-                 font=(FONT, 17, 'bold')).place(relx=0.5, rely=0.5, anchor='center')
-        tt = tk.Frame(hd, bg=C_HEADER)
-        tt.pack(side='left', pady=14)
-        tk.Label(tt, text='友华光猫 Telnet 运维助手', fg='white', bg=C_HEADER,
-                 font=(FONT, 17, 'bold')).pack(anchor='w')
-        tk.Label(tt, text='PT1570-R10 / PT1500-H01  ·  RTL9617C 平台  ·  企业级运维工具',
-                 fg='#C7D7F5', bg=C_HEADER, font=(FONT, 9)).pack(anchor='w', pady=(3, 0))
-        tk.Label(hd, text='v1.3', fg='#C7D7F5', bg=C_HEADER,
-                 font=(FONT, 10)).pack(side='right', padx=24)
+        # 整个页面塞进 Canvas：内容比窗口高时，右侧出现滚动条，可以从头滚到底（含最下方日志）
+        outer = ttk.Frame(self.root)
+        outer.pack(fill='both', expand=True)
+        self.canvas = tk.Canvas(outer, background='#FFFFFF', highlightthickness=0,
+                                borderwidth=0, takefocus=0)
+        self.vsb = ttk.Scrollbar(outer, orient='vertical', command=self.canvas.yview)
+        self.canvas.configure(yscrollcommand=self.vsb.set)
+        self.vsb.pack(side='right', fill='y')
+        self.canvas.pack(side='left', fill='both', expand=True)
 
-        # 底部状态栏（先占位，保证主体区域不被挤压）
-        bar = tk.Frame(self.root, bg='#E8EDF5', height=28)
-        bar.pack(fill='x', side='bottom')
-        self.status = tk.Label(bar, text='就绪', bg='#E8EDF5', fg=C_MUTED, font=(FONT, 9), anchor='w')
-        self.status.pack(side='left', padx=16)
-        tk.Label(bar, text='⚠ 请勿在设备上执行 killall telnetd', bg='#E8EDF5', fg='#B45309',
-                 font=(FONT, 9)).pack(side='right', padx=16)
+        root = ttk.Frame(self.canvas, padding=10)
+        self._inner = root
+        self._win = self.canvas.create_window((0, 0), window=root, anchor='nw')
+        root.bind('<Configure>', self._on_inner_configure)
+        self.canvas.bind('<Configure>', self._on_canvas_configure)
+        self.root.bind_all('<MouseWheel>', self._on_wheel)
+        self.root.bind_all('<Button-4>', self._on_wheel)
+        self.root.bind_all('<Button-5>', self._on_wheel)
 
-        # 主体：grid 布局，行权重让日志区独占剩余空间
-        body = tk.Frame(self.root, bg=C_BG)
-        body.pack(fill='both', expand=True, padx=20, pady=16)
-        body.columnconfigure(0, weight=1)
-        body.columnconfigure(1, weight=0)
-        body.rowconfigure(0, weight=1)
-
-        left = tk.Frame(body, bg=C_BG)
-        left.grid(row=0, column=0, sticky='nsew')
-        right = tk.Frame(body, bg=C_BG, width=300)
-        right.grid(row=0, column=1, sticky='nsew', padx=(18, 0))
-        right.grid_propagate(False)
-        right.columnconfigure(0, weight=1)
-        right.rowconfigure(0, weight=1)
-
-        left.columnconfigure(0, weight=1)
-        left.rowconfigure(0, weight=0)              # 设备选择
-        left.rowconfigure(1, weight=0)              # 运维操作
-        left.rowconfigure(2, weight=1, minsize=200) # 操作日志（保底 200px）
-
-        # 机型卡片
-        dev = self._card(left, '设备选择', '')
-        dev.grid(row=0, column=0, sticky='ew', pady=(0, 12))
+        # 设备选择
+        dev = ttk.LabelFrame(root, text='设备选择（插网线后自动识别，也可手动选）', padding=10)
+        dev.pack(fill='x', pady=(0, 8))
         self.model_var = tk.StringVar(value='r10')
-        row = tk.Frame(dev, bg=C_CARD); row.pack(fill='x', padx=16, pady=(2, 6))
         self.rb = {}
-        for key in ('r10', 'h01'):
+        for i, key in enumerate(('r10', 'h01')):
             m = MODELS[key]
-            rb = tk.Radiobutton(row, text='  %s  ·  %s' % (m['name'], m['carrier']),
-                                variable=self.model_var, value=key, command=self._on_model,
-                                bg=C_CARD, fg=C_TEXT, activebackground=C_CARD,
-                                selectcolor=C_CARD, font=(FONT, 10, 'bold'), anchor='w')
-            rb.pack(side='left', padx=(0, 26))
+            rb = ttk.Radiobutton(dev, text='%s  ·  %s' % (m['name'], m['carrier']),
+                                 variable=self.model_var, value=key, command=self._on_model)
+            rb.grid(row=0, column=i, sticky='w', padx=(0 if i == 0 else 24, 0))
             self.rb[key] = rb
-        self.dev_info = tk.Label(dev, text='', bg=C_CARD, fg=C_MUTED, font=(FONT, 9), anchor='w')
-        self.dev_info.pack(fill='x', padx=16, pady=(0, 8))
+        self.dev_info = ttk.Label(dev, text='', foreground='#656D76')
+        self.dev_info.grid(row=1, column=0, columnspan=2, sticky='w', pady=(6, 0))
 
-        # 功能卡片：三个大厂风格按钮横排（主 / 次 / 危险）
-        ops = self._card(left, '运维操作', '选择操作后将在设备端执行，请保持网络连通')
-        ops.grid(row=1, column=0, sticky='ew', pady=(0, 12))
-        obtn = tk.Frame(ops, bg=C_CARD); obtn.pack(fill='x', padx=16, pady=(4, 14))
-        for i in range(3):
-            obtn.columnconfigure(i, weight=1)
-        self.btn_open = ActionButton(obtn, '①', '开启临时 Telnet', '立即开启 · 重启后失效', 'primary',
-                                     lambda: self._run('临时开启', act_open, False))
-        self.btn_persist = ActionButton(obtn, '②', '固化 Telnet 服务', '写入持久配置 · 重启保持', 'secondary',
-                                        lambda: self._run('固化服务', act_persist, False))
-        self.btn_restore = ActionButton(obtn, '③', '恢复出厂设置', '仅撤销 Telnet 改动', 'danger',
-                                        lambda: self._run('恢复出厂', act_restore, True))
+        # 运维操作
+        ops = ttk.LabelFrame(root, text='运维操作', padding=10)
+        ops.pack(fill='x', pady=(0, 8))
+        btns = ttk.Frame(ops)
+        btns.pack(fill='x')
+        self.btn_open = ttk.Button(btns, text='① 开启临时 Telnet（重启后失效）',
+                                   style='Run.TButton',
+                                   command=lambda: self._run('临时开启', act_open, False))
+        self.btn_persist = ttk.Button(btns, text='② 固化 Telnet 服务（重启保持）',
+                                      command=lambda: self._run('固化服务', act_persist, False))
+        self.btn_restore = ttk.Button(btns, text='③ 恢复出厂设置（仅撤销 Telnet 改动）',
+                                      command=lambda: self._run('恢复出厂', act_restore, True))
         for i, b in enumerate((self.btn_open, self.btn_persist, self.btn_restore)):
-            b.grid(row=0, column=i, sticky='nsew', padx=(0 if i == 0 else 12, 0))
-        self.act_buttons = (self.btn_open, self.btn_persist, self.btn_restore)
+            b.grid(row=0, column=i, sticky='w', padx=(0 if i == 0 else 8, 0), pady=3)
+        ttk.Label(ops, text='选择操作后将在设备端执行，请保持网络连通；'
+                            '⚠ 请勿在设备上执行 killall telnetd，操作完成后建议重启光猫。',
+                  foreground='#B45309').pack(fill='x', pady=(6, 0))
 
-        # 日志卡片：独占剩余高度，保证始终可见；点击操作会自动刷新
-        logc = self._card(left, '操作日志', '点击任意操作后自动刷新并实时回显')
-        logc.grid(row=2, column=0, sticky='nsew')
-        self.logbox = scrolledtext.ScrolledText(logc, bg='#FBFCFE', fg=C_TEXT,
-                                                font=('Consolas', 10), relief='flat',
-                                                wrap='word', padx=10, pady=8)
-        self.logbox.pack(fill='both', expand=True, padx=14, pady=(4, 14))
-        self.logbox.configure(state='disabled')
+        # 凭据速查
+        cred = ttk.LabelFrame(root, text='凭据速查（每项独立，可框选复制，或点 ⧉ 一键复制）', padding=10)
+        cred.pack(fill='x', pady=(0, 8))
+        self.cred_body = ttk.Frame(cred)
+        self.cred_body.pack(fill='x')
+        self.cred_body.columnconfigure(1, weight=1)
+
+        # 操作日志
+        logc = ttk.LabelFrame(root, text='操作日志', padding=6)
+        logc.pack(fill='both', expand=True)
+        self.logbox = tk.Text(logc, wrap='word', height=16,
+                              font=('Consolas', 10), background='#FFFFFF', foreground=C_TEXT,
+                              insertbackground=C_TEXT, highlightbackground='#D0D7DE',
+                              highlightthickness=1, borderwidth=0, selectbackground='#D3E3FD',
+                              padx=10, pady=8)
+        lsb = ttk.Scrollbar(logc, orient='vertical', command=self.logbox.yview)
+        self.logbox.configure(yscrollcommand=lsb.set)
+        self.logbox.pack(side='left', fill='both', expand=True)
+        lsb.pack(side='right', fill='y')
         for tag, col in [('ok', C_OK), ('err', C_WARN), ('warn', '#B45309'), ('info', C_MUTED)]:
-            self.logbox.tag_configure(tag, foreground=col)
+            self.logbox.tag_config(tag, foreground=col)
+        self.logbox.configure(state='disabled')
 
-        # 右侧凭据速查：只读输入框，鼠标可任意框选 + Ctrl+C 复制
-        cred = self._card(right, '凭据速查', '鼠标框选即可复制')
-        cred.pack(fill='both', expand=True)
-        self.cred_body = tk.Frame(cred, bg=C_CARD)
-        self.cred_body.pack(fill='both', expand=True, padx=14, pady=(4, 6))
+        # 状态栏（页面最下方，滚到底可见）
+        self.status = ttk.Label(root, text='就绪  ·  PT1570-R10 / PT1500-H01  ·  RTL9617C',
+                                foreground='#5F6368')
+        self.status.pack(anchor='w', pady=(6, 0))
 
         self._refresh_cred()
 
-    def _card(self, parent, title, subtitle):
-        f = tk.Frame(parent, bg=C_CARD, highlightbackground=C_LINE, highlightthickness=1)
-        h = tk.Frame(f, bg=C_CARD); h.pack(fill='x', padx=16, pady=(10, 0))
-        tk.Label(h, text=title, bg=C_CARD, fg=C_TEXT, font=(FONT, 11, 'bold')).pack(anchor='w')
-        if subtitle:
-            tk.Label(h, text=subtitle, bg=C_CARD, fg=C_MUTED, font=(FONT, 8)).pack(anchor='w', pady=(1, 0))
-        return f
+    # ---------------- 整页滚动 ----------------
+    def _autosize(self):
+        """按内容实际高度定窗口大小：装得下就一次显示全，装不下就靠右侧滚动条。"""
+        try:
+            self.root.update_idletasks()
+            need_w = self._inner.winfo_reqwidth() + 28
+            need_h = self._inner.winfo_reqheight() + 8
+            sw, sh = self.root.winfo_screenwidth(), self.root.winfo_screenheight()
+            win_w = min(max(1000, need_w), max(820, sw - 80))
+            win_h = min(max(620, need_h), max(520, sh - 120))
+            self.root.geometry('%dx%d' % (win_w, win_h))
+        except Exception:
+            pass
+
+    def _on_inner_configure(self, _=None):
+        """内容尺寸变了就刷新可滚动范围。"""
+        try:
+            self.canvas.configure(scrollregion=self.canvas.bbox('all'))
+        except Exception:
+            pass
+
+    def _on_canvas_configure(self, event):
+        """视口变化：内容宽度跟随窗口；比视口矮时撑满高度，日志区仍可继续拉伸。"""
+        try:
+            need = self._inner.winfo_reqheight()
+            self.canvas.itemconfigure(self._win, width=event.width,
+                                      height=max(event.height, need))
+            self.canvas.configure(scrollregion=self.canvas.bbox('all'))
+        except Exception:
+            pass
+
+    def _on_wheel(self, event):
+        """滚轮滚整页；指针在日志框上时交给日志自己滚。"""
+        w = self.root.winfo_containing(event.x_root, event.y_root)
+        while w is not None:
+            if w is self.logbox:
+                return None
+            w = getattr(w, 'master', None)
+        first, last = self.canvas.yview()
+        if first <= 0.0 and last >= 1.0:      # 内容装得下，整页不用滚
+            return None
+        num = getattr(event, 'num', None)
+        if num == 4:
+            step = -1
+        elif num == 5:
+            step = 1
+        else:
+            step = -1 if getattr(event, 'delta', 0) > 0 else 1
+        self.canvas.yview_scroll(step * 3, 'units')
+        return 'break'
 
     def _refresh_cred(self):
         for w in self.cred_body.winfo_children():
             w.destroy()
         m = MODELS[self.model]
         self.dev_info.configure(text='%s  ·  %s  ·  管理地址 %s' % (m['carrier'], m['platform'], m['host']))
-        tk.Label(self.cred_body, text='每项独立，鼠标框选即可复制；或点 ⧉ 一键复制',
-                 bg=C_CARD, fg=C_MUTED, font=(FONT, 8), wraplength=250, justify='left').pack(anchor='w', pady=(0, 4))
         if self.model == 'r10':
             rows = [
                 ('Web 用户名', 'CUAdmin', False),
@@ -526,30 +548,31 @@ class App:
                  '主 http://192.168.1.1:8080/cgi-bin/abcdidfope94e0934jiewru8ew414.cgi\n'
                  '备 http://192.168.1.1/cgi-bin/abcdidfope94e0934jiewru8ew414.cgi', True),
             ]
-        for label, val, multi in rows:
-            r = tk.Frame(self.cred_body, bg=C_CARD)
-            r.pack(fill='x', pady=4)
-            tk.Label(r, text=label, bg=C_CARD, fg=C_MUTED, font=(FONT, 9), width=12, anchor='w').pack(side='left')
+        for i, (label, val, multi) in enumerate(rows):
+            ttk.Label(self.cred_body, text=label, width=13).grid(
+                row=i, column=0, sticky='w', padx=(0, 8), pady=3)
             if multi:
-                # 长地址用可换行文本框，完整可见且仍可鼠标框选 + Ctrl+C
-                box = tk.Text(r, height=2, font=(FONT, 8), relief='flat', bd=0,
-                              bg='#F3F6FB', fg=C_TEXT, wrap='word',
-                              highlightthickness=1, highlightbackground=C_LINE,
+                # 长地址用可换行文本框，完整可见且仍可框选 + Ctrl+C
+                box = tk.Text(self.cred_body, height=2, font=(FONT, 9), relief='flat', bd=0,
+                              bg='#F6F8FA', fg=C_TEXT, wrap='word', padx=6, pady=4,
+                              highlightthickness=1, highlightbackground='#D0D7DE',
                               selectbackground=C_ACCENT, selectforeground='white')
                 box.insert('1.0', val)
                 box.configure(state='disabled')
-                box.pack(side='left', fill='x', expand=True, padx=(4, 2), pady=1)
+                box.grid(row=i, column=1, sticky='ew', pady=3)
             else:
-                e = tk.Entry(r, font=(FONT, 9), relief='flat', bd=0,
-                             bg='#F3F6FB', readonlybackground='#F3F6FB', fg=C_TEXT,
-                             highlightthickness=1, highlightbackground=C_LINE,
-                             selectbackground=C_ACCENT, selectforeground='white')
+                e = ttk.Entry(self.cred_body)
                 e.insert(0, val)          # 必须先 insert 再切 readonly，否则内容为空
                 e.configure(state='readonly')
-                e.pack(side='left', fill='x', expand=True, padx=(4, 2), ipady=3)
-            cp = tk.Label(r, text='⧉', bg=C_CARD, fg=C_ACCENT, font=(FONT, 12), cursor='hand2')
-            cp.pack(side='right')
-            cp.bind('<Button-1>', lambda ev, x=val: self._copy(x))
+                e.grid(row=i, column=1, sticky='ew', pady=3)
+            cp = ttk.Button(self.cred_body, text='⧉ 复制', width=8,
+                            command=lambda v=val: self._copy(v))
+            cp.grid(row=i, column=2, sticky='w', padx=(8, 0), pady=3)
+
+    def _set_buttons(self, on):
+        state = 'normal' if on else 'disabled'
+        for b in self.act_buttons:
+            b.configure(state=state)
 
     def _copy(self, val):
         try:
@@ -588,8 +611,7 @@ class App:
                 elif kind == 'done':
                     self.busy = False
                     self.status.configure(text=a)
-                    for btn in self.act_buttons:
-                        btn.set_enabled(True)
+                    self._set_buttons(True)
                 elif kind == 'model':
                     self.model = a
                     self.model_var.set(a)
@@ -622,8 +644,7 @@ class App:
                 return
         self.busy = True
         self.status.configure(text='正在执行：%s …' % title)
-        for btn in self.act_buttons:
-            btn.set_enabled(False)
+        self._set_buttons(False)
         self._reset_log(title)  # 点击后自动刷新日志
         cfg = MODELS[self.model]
 
@@ -639,10 +660,6 @@ class App:
 
 def main():
     root = tk.Tk()
-    try:
-        root.call('tk', 'scaling', 1.0)
-    except Exception:
-        pass
     App(root)
     root.mainloop()
 
