@@ -34,30 +34,32 @@ MODELS = {
         'name': 'PT1500-H01', 'carrier': '中国电信', 'platform': 'RTL9617C · 2.5G',
         'host': '192.168.1.1',
         'cgi_paths': [
-            'http://192.168.1.1:8080/cgi-bin/abcdidfope94e0934jiewru8ew414.cgi',
-            'http://192.168.1.1/cgi-bin/abcdidfope94e0934jiewru8ew414.cgi',
+            'http://{h}:8080/cgi-bin/abcdidfope94e0934jiewru8ew414.cgi',
+            'http://{h}/cgi-bin/abcdidfope94e0934jiewru8ew414.cgi',
         ],
         'telnet_user': 'admin', 'telnet_pass': 'TeleCom_1234', 'su_pass': 'TeleCom_a6c3b2',
         'persist': 'autostart',
         'autostart_dir': '/opt/upt/apps',
         'autostart_file': '/opt/upt/apps/yhdiag',
-        'cgi': 'http://192.168.1.1:8080/cgi-bin/abcdidfope94e0934jiewru8ew414.cgi',
+        'cgi': 'http://{h}:8080/cgi-bin/abcdidfope94e0934jiewru8ew414.cgi',
     },
 }
-BASE = 'http://192.168.1.1'
 
-# 配色（企业蓝 · 克制的大厂风格）
-C_HEADER = '#1A56DB'
-C_HEADER_D = '#163F9E'
-C_ACCENT = '#2563EB'
-C_OK = '#059669'
-C_WARN = '#DC2626'
-C_BG = '#F3F4F6'
-C_CARD = '#FFFFFF'
-C_TEXT = '#1F2937'
-C_MUTED = '#6B7280'
-C_LINE = '#E5E7EB'
-FONT = 'Microsoft YaHei UI'
+# 光猫地址：界面里可以改，改完后所有请求都跟着走
+HOST = '192.168.1.1'
+
+
+def base():
+    return 'http://%s' % HOST
+
+
+def set_host(v):
+    """规范化输入：去掉 http:// 前缀和路径，只留 IP / 主机名。"""
+    global HOST
+    v = re.sub(r'^[a-zA-Z][a-zA-Z0-9+.-]*://', '', (v or '').strip())
+    v = v.split('/')[0].strip() or '192.168.1.1'
+    HOST = v
+    return HOST
 
 
 # ============================ 网络工具 ============================
@@ -81,9 +83,9 @@ def http_get(url, timeout=6):
 
 
 def detect_model():
-    if port_open('192.168.1.1', 8080):
+    if port_open(HOST, 8080):
         return 'h01'
-    st, body, _ = http_get(BASE + '/admin/login_admin.asp', timeout=6)
+    st, body, _ = http_get(base() + '/admin/login_admin.asp', timeout=6)
     if st == 200 and ('postTableEncrypt' in body or 'Unicom' in body):
         return 'r10'
     return None
@@ -163,7 +165,7 @@ def _ef(v):
 
 
 def r10_web_login(op, user, pwd):
-    html = op.open(BASE + '/admin/login_admin.asp', timeout=8).read().decode('utf-8', 'replace')
+    html = op.open(base() + '/admin/login_admin.asp', timeout=8).read().decode('utf-8', 'replace')
     m = re.search(r"name='csrftoken' value='([^']+)'", html)
     tok = m.group(1) if m else ''
     p = base64.b64encode(pwd.encode()).decode()
@@ -171,21 +173,21 @@ def r10_web_login(op, user, pwd):
     flag = _csum(''.join('%s=%s&' % (n, _ef(v)) for n, v in fields))
     data = {'psd1': p, 'psd': p, 'username': user, 'submit.htm?login_admin.asp': 'Send',
             'postSecurityFlag': str(flag), 'csrftoken': tok}
-    req = urllib.request.Request(BASE + '/boaform/admin/formLogin', data=urllib.parse.urlencode(data).encode(),
-        headers={'Content-Type': 'application/x-www-form-urlencoded', 'Referer': BASE + '/admin/login_admin.asp'})
+    req = urllib.request.Request(base() + '/boaform/admin/formLogin', data=urllib.parse.urlencode(data).encode(),
+        headers={'Content-Type': 'application/x-www-form-urlencoded', 'Referer': base() + '/admin/login_admin.asp'})
     r = op.open(req, timeout=8); out = r.read(2000).decode('utf-8', 'replace')
     return '密码错误' not in out
 
 
 def r10_web_form(op, telneten):
-    v = op.open(BASE + '/bd/vermod.asp', timeout=8).read().decode('utf-8', 'replace')
+    v = op.open(base() + '/bd/vermod.asp', timeout=8).read().decode('utf-8', 'replace')
     tok = re.search(r"name='csrftoken' value='([^']+)'", v).group(1)
     fields = [('telneten', str(telneten)), ('submit-url', '/bd/vermod.asp')]
     flag = _csum(''.join('%s=%s&' % (n, _ef(val)) for n, val in fields))
     data = {'telneten': str(telneten), 'submit-url': '/bd/vermod.asp',
             'postSecurityFlag': str(flag), 'csrftoken': tok}
-    req = urllib.request.Request(BASE + '/boaform/formTelnetEnable', data=urllib.parse.urlencode(data).encode(),
-        headers={'Content-Type': 'application/x-www-form-urlencoded', 'Referer': BASE + '/bd/vermod.asp'})
+    req = urllib.request.Request(base() + '/boaform/formTelnetEnable', data=urllib.parse.urlencode(data).encode(),
+        headers={'Content-Type': 'application/x-www-form-urlencoded', 'Referer': base() + '/bd/vermod.asp'})
     try: op.open(req, timeout=8).read(1000)
     except Exception: pass
 
@@ -208,7 +210,7 @@ def act_open(cfg, log, model):
     else:
         log('正在触发隐藏服务入口…')
         ok = None
-        for url in cfg['cgi_paths']:
+        for url in [u.format(h=cfg['host']) for u in cfg['cgi_paths']]:
             st, _, _ = http_get(url, timeout=8)
             if st == 200: ok = url; break
         if not ok:
@@ -238,7 +240,8 @@ def act_persist(cfg, log, model):
         log(('[成功] 持久化开关已写入。' if ok else '[错误] 写入校验未通过，请检查日志。'), 'ok' if ok else 'err')
         log('提示：重启设备后固化设置生效。')
     else:
-        adir, afile, cgi0 = cfg['autostart_dir'], cfg['autostart_file'], cfg['cgi_paths'][0]
+        adir, afile = cfg['autostart_dir'], cfg['autostart_file']
+        cgi0 = cfg['cgi_paths'][0].format(h=cfg['host'])
         w = t.send('command -v wget || ls /bin/wget /usr/bin/wget 2>/dev/null', 1.2)
         if 'wget' not in w:
             log('[警告] 未检测到 wget，固化脚本可能无法生效。', 'warn')
@@ -414,7 +417,7 @@ class App:
         self.root.bind_all('<Button-5>', self._on_wheel)
 
         # 设备选择
-        dev = ttk.LabelFrame(root, text='设备选择（插网线后自动识别，也可手动选）', padding=10)
+        dev = ttk.LabelFrame(root, text='设备选择', padding=10)
         dev.pack(fill='x', pady=(0, 8))
         self.model_var = tk.StringVar(value='r10')
         self.rb = {}
@@ -424,8 +427,18 @@ class App:
                                  variable=self.model_var, value=key, command=self._on_model)
             rb.grid(row=0, column=i, sticky='w', padx=(0 if i == 0 else 24, 0))
             self.rb[key] = rb
+        # 光猫 IP：可手动改，改完直接点下面的操作就用新地址
+        iprow = ttk.Frame(dev)
+        iprow.grid(row=1, column=0, columnspan=2, sticky='w', pady=(8, 0))
+        ttk.Label(iprow, text='光猫 IP').pack(side='left', padx=(0, 8))
+        self.ip_var = tk.StringVar(value=HOST)
+        self.ip_entry = ttk.Entry(iprow, textvariable=self.ip_var, width=18)
+        self.ip_entry.pack(side='left')
+        ttk.Button(iprow, text='重新识别', command=self._redetect).pack(side='left', padx=(8, 0))
+        ttk.Label(iprow, text='改完直接点操作按钮即生效', foreground='#656D76').pack(side='left', padx=(10, 0))
+
         self.dev_info = ttk.Label(dev, text='', foreground='#656D76')
-        self.dev_info.grid(row=1, column=0, columnspan=2, sticky='w', pady=(6, 0))
+        self.dev_info.grid(row=2, column=0, columnspan=2, sticky='w', pady=(6, 0))
 
         # 运维操作
         ops = ttk.LabelFrame(root, text='运维操作', padding=10)
@@ -530,7 +543,8 @@ class App:
         for w in self.cred_body.winfo_children():
             w.destroy()
         m = MODELS[self.model]
-        self.dev_info.configure(text='%s  ·  %s  ·  管理地址 %s' % (m['carrier'], m['platform'], m['host']))
+        h = self._host()
+        self.dev_info.configure(text='%s  ·  %s  ·  管理地址 %s' % (m['carrier'], m['platform'], h))
         if self.model == 'r10':
             rows = [
                 ('Web 用户名', 'CUAdmin', False),
@@ -545,8 +559,8 @@ class App:
                 ('Telnet 密码', 'TeleCom_1234', False),
                 ('提权密码', 'TeleCom_a6c3b2', False),
                 ('隐藏 CGI 入口',
-                 '主 http://192.168.1.1:8080/cgi-bin/abcdidfope94e0934jiewru8ew414.cgi\n'
-                 '备 http://192.168.1.1/cgi-bin/abcdidfope94e0934jiewru8ew414.cgi', True),
+                 '主 %s\n备 %s' % (m['cgi_paths'][0].format(h=h),
+                                   m['cgi_paths'][1].format(h=h)), True),
             ]
         for i, (label, val, multi) in enumerate(rows):
             ttk.Label(self.cred_body, text=label, width=13).grid(
@@ -580,6 +594,27 @@ class App:
             self.status.configure(text='已复制：%s' % val)
         except Exception:
             pass
+
+    def _host(self):
+        """输入框里的地址（去掉 http:// 与路径），空则回落默认值。"""
+        v = re.sub(r'^[a-zA-Z][a-zA-Z0-9+.-]*://', '', (self.ip_var.get() or '').strip())
+        return v.split('/')[0].strip() or '192.168.1.1'
+
+    def _redetect(self):
+        set_host(self._host())
+        self.ip_var.set(HOST)
+        self._refresh_cred()
+        self._set_buttons(False)
+        threading.Thread(target=self._detect_thread, daemon=True).start()
+
+    def _detect_thread(self):
+        m = detect_model()
+        if m:
+            self.q.put(('model', m, ''))
+            self._log('识别成功：%s。凭据速查已同步。' % MODELS[m]['name'], 'ok')
+        else:
+            self._log('未能在 %s 上识别到设备，请确认地址与机型。' % HOST, 'warn')
+        self.q.put(('detect_done', '', ''))
 
     def _on_model(self):
         self.model = self.model_var.get()
@@ -616,18 +651,15 @@ class App:
                     self.model = a
                     self.model_var.set(a)
                     self._refresh_cred()
+                elif kind == 'detect_done':
+                    self._set_buttons(True)
         except queue.Empty:
             pass
         self.root.after(120, self._poll)
 
     def _boot_detect(self):
-        self._log('正在识别当前连接的设备…', 'info')
-        m = detect_model()
-        if m:
-            self.q.put(('model', m, ''))
-            self._log('识别成功：%s。凭据速查已同步。' % MODELS[m]['name'], 'ok')
-        else:
-            self._log('未能自动识别设备，请手动选择机型。', 'warn')
+        self._log('正在识别当前连接的设备（%s）…' % HOST, 'info')
+        self._detect_thread()
 
     def _run(self, title, action, confirm):
         if self.busy:
@@ -642,11 +674,15 @@ class App:
                     icon='warning'):
                 self._log('已取消「%s」操作。' % title, 'warn')
                 return
+        set_host(self._host())
+        self.ip_var.set(HOST)
+        self._refresh_cred()
         self.busy = True
         self.status.configure(text='正在执行：%s …' % title)
         self._set_buttons(False)
         self._reset_log(title)  # 点击后自动刷新日志
-        cfg = MODELS[self.model]
+        cfg = dict(MODELS[self.model])
+        cfg['host'] = HOST
 
         def worker():
             try:
