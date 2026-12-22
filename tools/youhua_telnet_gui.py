@@ -8,7 +8,7 @@
   · 开启临时 Telnet（重启后失效）
   · 固化 Telnet 服务（重启后保持）
   · 恢复出厂设置（仅撤销 Telnet 相关改动，不影响宽带业务与光口注册）
-  · 凭据速查（各机型 Web 超密 / Telnet 账号 / 提权密码 / CGI 入口）
+  · 凭据速查（各机型 Web 超密 / Telnet 账号 / su 提权密码 / CGI 入口）
 
 说明：所有网络操作在后台线程执行，日志经队列回传主线程，界面不卡顿。
 """
@@ -443,8 +443,7 @@ class App:
         self.ip_var = tk.StringVar(value=HOST)
         self.ip_entry = ttk.Entry(iprow, textvariable=self.ip_var, width=18)
         self.ip_entry.pack(side='left')
-        ttk.Button(iprow, text='重新识别', command=self._redetect).pack(side='left', padx=(8, 0))
-        ttk.Label(iprow, text='改完直接点操作按钮即生效', foreground='#656D76').pack(side='left', padx=(10, 0))
+        ttk.Button(iprow, text='确认光猫IP', command=self._redetect).pack(side='left', padx=(8, 0))
 
         self.dev_info = ttk.Label(dev, text='', foreground='#656D76')
         self.dev_info.grid(row=2, column=0, columnspan=2, sticky='w', pady=(6, 0))
@@ -468,7 +467,7 @@ class App:
                   foreground='#B45309').pack(fill='x', pady=(6, 0))
 
         # 凭据速查
-        cred = ttk.LabelFrame(root, text='凭据速查（每项独立，可框选复制，或点 ⧉ 一键复制）', padding=10)
+        cred = ttk.LabelFrame(root, text='凭据速查', padding=10)
         cred.pack(fill='x', pady=(0, 8))
         self.cred_body = ttk.Frame(cred)
         self.cred_body.pack(fill='x')
@@ -560,13 +559,13 @@ class App:
                 ('Web 密码', 'CUAdmin', False),
                 ('Telnet 用户名', 'yhtcAdmin', False),
                 ('Telnet 密码', 'Cuc@YHfw', False),
-                ('提权密码', 'CUAdmin', False),
+                ('su提权密码', 'CUAdmin', False),
             ]
         else:
             rows = [
                 ('Telnet 用户名', 'admin', False),
                 ('Telnet 密码', 'TeleCom_1234', False),
-                ('提权密码', 'TeleCom_a6c3b2', False),
+                ('su提权密码', 'TeleCom_a6c3b2', False),
                 ('隐藏 CGI 入口',
                  '主 %s\n备 %s' % (m['cgi_paths'][0].format(h=h),
                                    m['cgi_paths'][1].format(h=h)), True),
