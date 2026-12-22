@@ -45,6 +45,15 @@ MODELS = {
     },
 }
 
+# 配色（蓝白 · 克制的大厂风格）
+C_ACCENT = '#2563EB'
+C_OK = '#059669'
+C_WARN = '#DC2626'
+C_CARD = '#FFFFFF'
+C_TEXT = '#1F2937'
+C_MUTED = '#6B7280'
+FONT = 'Microsoft YaHei UI'
+
 # 光猫地址：界面里可以改，改完后所有请求都跟着走
 HOST = '192.168.1.1'
 
