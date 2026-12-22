@@ -1,0 +1,14 @@
+# offload 版附加闸门（在 .github/required-packages.txt 之后追加校验）
+#
+# 语法同主清单：包名 = defconfig 后必须为 y；!name = 必须不启用
+# 这些是“卸载真的能跑”的前提，缺了就是白编一版：
+#   kmod-nft-fullcone  FullCone NAT 内核模块（fw4 option fullcone）
+#   kmod-nft-bridge    bridge family 流表（桥接流才能进硬件卸载）
+#   kmod-nft-offload   flowtable 卸载支持
+#   kmod-nf-flow       flowtable 框架本体
+kmod-nft-fullcone
+kmod-nft-bridge
+kmod-nft-offload
+kmod-nf-flow
+# 桥接场景不需要把 L2 帧拉进 netfilter，装了反而伤上传带宽
+!kmod-br-netfilter
