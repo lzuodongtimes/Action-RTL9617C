@@ -7,6 +7,9 @@
 #   config_delta                  叠加在 configs/rtl9617c.config 之上的增量 .config
 #   diy_p3                        config 加载之后追加执行的脚本
 #   required_extra                附加必需包清单
+#   trigger_event                 调用方的真实触发事件（schedule / workflow_dispatch）
+#                                 必须由调用方传进来：workflow_call 下 github.event_name 不可靠，
+#                                 传空了会退化成“每次都编”，把 6h 轮询变成 6h 全量重编。
 #
 # 调用方：
 #   .github/workflows/build-openwrt-offload.yml
@@ -56,6 +59,11 @@ on:
         required: false
         default: ''
         type: string
+      trigger_event:
+        description: '调用方的触发事件（schedule / workflow_dispatch），留空则退化为总是编译'
+        required: false
+        default: ''
+        type: string
 
 env:
   BUILD_ROOT: /workdir
@@ -75,6 +83,7 @@ env:
   DIY_P2_SH: diy-part2.sh
   DIY_P3_SH: ${{ inputs.diy_p3 }}
   REQUIRED_EXTRA: ${{ inputs.required_extra }}
+  TRIGGER_EVENT: ${{ inputs.trigger_event }}
   SOC: rtl9617c
   PROFILE: ${{ inputs.profile || 'all' }}
   UPLOAD_BIN_DIR: false
@@ -153,10 +162,11 @@ jobs:
           LAST_PK=$(printf '%s\n' "$BODY" | grep -m1 '^pk_sha:' | awk '{print $2}' || true)
         fi
 
-        EVENT="${{ github.event_name }}"
+        # 真实触发事件：优先用调用方传进来的（workflow_call 下 github.event_name 不可信）
+        EVENT="${TRIGGER_EVENT:-${{ github.event_name }}}"
         SHOULD=0; WHY=""
         if [ "$EVENT" != "schedule" ]; then
-          SHOULD=1; WHY="手动/被调用触发，总是编译"
+          SHOULD=1; WHY="$EVENT 触发，总是编译"
         elif [ -z "$LAST_TAG" ]; then
           SHOULD=1; WHY="首次构建，无历史 release"
         elif [ "$OW_NEW" != "$LAST_OW" ] || [ "$PK_NEW" != "$LAST_PK" ]; then
@@ -183,7 +193,7 @@ jobs:
           echo "- **结论: $([ "$SHOULD" = 1 ] && echo 编译 || echo 跳过) — $WHY**"
         } >> "$GITHUB_STEP_SUMMARY"
 
-  # 把主树与 packages feed 打成镜像快照 artifact，供 build 解包；
+  # 把主树与 packages feed 打成镜像快照 artifact，供 build 解包，同时跟固件一起进 release；
   # mirror 模式（上游不可达）直接取最后固件 release 里的两份快照补编。
   prepare-source:
     needs: check
@@ -249,6 +259,7 @@ jobs:
         echo "Source    : ${SOURCE} (${REPO_URL})"
         echo "Branch    : ${REPO_BRANCH}"
         echo "Release   : ${RELEASE_PREFIX}*"
+        echo "Event     : ${TRIGGER_EVENT:-$(echo ${GITHUB_EVENT_NAME})}"
         echo "SoC       : ${SOC}"
         echo "Profile   : ${PROFILE}"
         echo "Config    : configs/${SOC}.config + ${CONFIG_DELTA:-无}"
