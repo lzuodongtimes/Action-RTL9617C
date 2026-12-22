@@ -245,7 +245,7 @@ jobs:
         echo "Profile   : ${PROFILE}"
         echo "Runner    : $(lsb_release -ds 2>/dev/null || echo unknown)"
         echo "=========================================="
-        ALLOWED="youhua_pt1500_h10_2p5g youhua_pt1500_h01_2p5g youhua_pt1570_h10_cu_2p5g tianyi_tyfza1_2p5g tianyi_tyfza1_4ge tianyi_tyfza1_2p5g_asic tianyi_tyfza1_4ge_asic youhua_pt1570_r10_4ge all"
+        ALLOWED="youhua_pt1500_h10_2p5g youhua_pt1500_h01_2p5g youhua_pt1570_h10_cu_2p5g youhua_pt1570_h10_ct_2p5g tianyi_tyfza1_2p5g tianyi_tyfza1_4ge tianyi_tyfza1_2p5g_asic tianyi_tyfza1_4ge_asic tianyi_tyfca1_2p5g youhua_pt1570_r10_4ge all"
         ok=0
         for d in $ALLOWED; do [ "$d" = "${PROFILE}" ] && ok=1 && break; done
         if [ "$ok" != "1" ]; then
@@ -542,7 +542,17 @@ jobs:
           | sed -r 's/^CONFIG_TARGET_DEVICE_.*_DEVICE_(.*)=y$/\1/' \
           | paste -sd'+' - > DEVICE_NAME || true
         DN="$(cat DEVICE_NAME 2>/dev/null | tr -d '\r\n')"
+        DN="${DN#_}"
+        # 多机型时全部设备名拼起来已超 220 字符，加上前缀与时间戳会顶穿 GitHub
+        # artifact 名的 256 字符上限（编译能过、最后上传失败），所以多机型只留
+        # 「方位_设备数」，单机型才用完整设备名，并统一做 60 字符兜底。
+        DEVCNT=$(printf %s "$DN" | tr '+' '\n' | grep -c . || true)
+        if [ "${#DN}" -gt 60 ] || [ "${DEVCNT:-0}" -gt 1 ]; then
+          DN="${PROFILE}_${DEVCNT:-0}dev"
+          echo "多机型，artifact 名用缩写: ${DN}"
+        fi
         [ -n "${DN}" ] || DN="${PROFILE}"
+        if [ "${#DN}" -gt 60 ]; then DN="$(printf %s "$DN" | cut -c1-60)"; fi
         echo "DEVICE_NAME=_${DN}" >> "$GITHUB_ENV"
         echo "FILE_DATE=_$(date +"%Y%m%d%H%M")" >> "$GITHUB_ENV"
 
