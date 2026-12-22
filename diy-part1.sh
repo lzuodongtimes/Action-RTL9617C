@@ -8,6 +8,42 @@ echo "=========================================="
 echo "拉取可选插件 (diy-part1.sh - RTL9617C)"
 echo "=========================================="
 
+# ---------------------------------------------------------------
+# 目标板名归一（2026-12-22）
+# 上游 crysister/rtl9617c-immortalwrt 在 commit d9d9316 里把
+# target/linux/rtl9617c 改名为 target/linux/taurus，同时 BOARD 改成 taurus。
+# 本流水线的 .config、机型白名单、Release 命名都按 rtl9617c 组织；若沿用
+# taurus，workflow 写入的 CONFIG_TARGET_rtl9617c 会成为未知符号，
+# make defconfig 回落到默认 target（mediatek/filogic），连带把
+# DEPENDS 里带 @TARGET_rtl9617c 的原生包（rtl9617c-pon-control、
+# rtl9617c-pe-offload、luci-app-rtl9617c-pon/-pe/-qos-v2）全部丢弃，
+# 最终在「校验关键包」一步失败。
+# feed 侧已按 @(TARGET_taurus||TARGET_rtl9617c) 双兼容，因此这里在树内
+# 把目录与 BOARD 统一回 rtl9617c；OpenWrt 主树本来就叫 rtl9617c，不受影响。
+# ---------------------------------------------------------------
+LEGACY_TARGET="target/linux/rtl9617c"
+RENAMED_TARGET="target/linux/taurus"
+if [ -d "$RENAMED_TARGET" ] && [ ! -d "$LEGACY_TARGET" ]; then
+  mv "$RENAMED_TARGET" "$LEGACY_TARGET"
+  sed -i 's/^BOARD:=taurus$/BOARD:=rtl9617c/' "$LEGACY_TARGET/Makefile"
+  if grep -q '^BOARD:=rtl9617c$' "$LEGACY_TARGET/Makefile"; then
+    echo "✅ 已将 target/linux/taurus 归一为 rtl9617c（BOARD:=rtl9617c）"
+  else
+    echo "::error::$LEGACY_TARGET/Makefile 里 BOARD 未改成 rtl9617c，上游结构可能又变了"
+    exit 1
+  fi
+  # 目标目录内部若残留 TARGET_taurus 引用，一并改为 TARGET_rtl9617c
+  for f in $(grep -rl 'TARGET_taurus' "$LEGACY_TARGET" 2>/dev/null); do
+    sed -i 's/TARGET_taurus/TARGET_rtl9617c/g' "$f"
+    echo "   ↳ 已替换 TARGET_taurus -> TARGET_rtl9617c: $f"
+  done
+elif [ -d "$LEGACY_TARGET" ]; then
+  echo "ℹ️ 目标目录本就是 rtl9617c，跳过归一"
+else
+  echo "::error::target/linux 下既没有 rtl9617c 也没有 taurus，上游目标名可能又变了"
+  exit 1
+fi
+
 # 修正上游 image/Makefile 里的包名拼写：conntrack-tools 并不存在，
 # 只产出 conntrack / conntrackd；PER_DEVICE_ROOTFS=y 下会让 apk 组装 rootfs 报缺包。
 IMG_MK="target/linux/rtl9617c/image/Makefile"
