@@ -5,15 +5,43 @@
 
 ## 一、两条新 build
 
-| 工作流 | 上游 | Release 前缀 |
-|---|---|---|
-| `build-openwrt-offload.yml` | `lyq1996/rtl9617c-openwrt@refactor` | `rtl9617c-openwrt-offload-` |
-| `build-immortalwrt-offload.yml` | `crysister/rtl9617c-immortalwrt@master` | `rtl9617c-immortalwrt-offload-` |
+| 工作流 | 上游 | Release 前缀 | 6h 轮询 |
+|---|---|---|---|
+| `build-openwrt-offload.yml` | `lyq1996/rtl9617c-openwrt@refactor` | `rtl9617c-openwrt-offload-` | `25 */6` |
+| `build-immortalwrt-offload.yml` | `crysister/rtl9617c-immortalwrt@master` | `rtl9617c-immortalwrt-offload-` | `55 */6` |
 
-两条都只手动触发（默认不挂 cron，省额度），编排复用 `.github/workflows/rtl9617c-pipeline.yml`。
+节奏与原有两条完全一致（原有：`10 */6` / `40 */6`，四条错开 10/25/40/55）：
+每 6 小时探测上游 HEAD，与上次 Release body 里的 `upstream_sha` / `pk_sha` 比对，
+**有变更才编，没变更 check 直接跳过**；也可以随时手动 Run workflow（手动一律编）。
+
+编排复用 `.github/workflows/rtl9617c-pipeline.yml`。
 原有 `build-openwrt.yml` / `build-immortalwrt.yml` **未改一行**，前缀、缓存、Release 清理全部隔离。
 
-## 二、三条优化的真实落地点
+### 一个容易踩的坑：`trigger_event`
+
+可复用工作流里的 `github.event_name` 不可靠（可能不是 `schedule`）。若直接用，
+定时轮询会退化成“每 6 小时都全量重编一次”。所以流水线加了一个 `trigger_event` 输入，
+由调用方传 `${{ github.event_name }}`，check 里以它为准：
+
+```bash
+EVENT="${TRIGGER_EVENT:-${{ github.event_name }}}"
+```
+
+传空了就当作手动触发（宁可多编一次，不能误跳）。
+
+## 二、Release 里到底有什么
+
+每个成功固件的 Release 同时挂上：
+
+- 固件产物：`*.squashfs-sysupgrade.itb`、`*-initramfs-recovery.itb`、`sha256sums` 等（`firmware/*`）
+- 源码快照：`openwrt-src.tar.gz`（主树，含 .git）+ `packages-src.tar.gz`（rtl9617c feed，含 submodule）
+- body 里的比对锥点：`upstream_sha: <40位>` / `pk_sha: <40位>`
+
+上游删库或不可达时，check 会把 `source_mode` 切到 `mirror`，直接从同前缀最后一份 Release 里的
+两份源码快照补编一次；连快照也没有就冻结本轮，保留最后一版固件。旧版本清理只删同前缀的，
+保留最新 3 份。
+
+## 三、三条优化的真实落地点
 
 ### 1. 桥接/路由硬件卸载 —— 内核已内建，关键是运行期开关
 
@@ -55,7 +83,7 @@ network.@globals[0].steering_flows='65536'
 本树自带 fw4 fullcone 补丁与 nftables fullcone 表达式支持。路由模式下一对一全锥；
 桥接模式（上级路由拨号）下不经过本机 NAT，该功能不参与转发，不影响。
 
-## 三、“测速上传掉速”到底在修什么
+## 四、“测速上传掉速”到底在修什么
 
 场景：**桥接模式、上级路由拨号**，即 LAN ↔ PON 二层转发。
 
@@ -93,7 +121,7 @@ cat /proc/interrupts | grep rtl9617c
 ethtool -S lan1 | head -40
 ```
 
-## 四、继续保留的约束
+## 五、继续保留的约束
 
 - 四个插件不编：homeproxy、frp(frpc)、集客 AC(gecoosac)、zerotier
   （`!` 前缀在主清单里，offload 版同样跑这套校验）。
