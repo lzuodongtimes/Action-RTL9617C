@@ -4,7 +4,7 @@
 #   执行时机：.config 已加载（含 configs/rtl9617c-offload.config 增量）、defconfig 之前，cwd = openwrt
 #
 # 分两段：
-#   A. 构建期闸门：驱动必须仍带 64K 硬件流表、FE 卸载必须still编进内核，否则直接红叉
+#   A. 构建期闸门与源码补丁：64K 硬件流表、FE 卸载内建、桥接诊断补丁可干净应用，否则直接红叉
 #   B. 运行期默认值：写进 files/，随固件落地
 #        1) fw4 软件 + 硬件流卸载全开（L3FE 接管已建立流，同时让硬件 RSS 生效）
 #        2) FullCone NAT（路由模式）
@@ -14,6 +14,10 @@
 # 不改上游任何脚本、不改 LAN 地址/主机名；用户已改过的 /etc/config 在保留配置升级时
 # 会被这里的 uci-defaults 重新校正一次（这是 offload 版的预期行为）。
 set -euo pipefail
+
+# 本脚本在 workflow 里以 "$GITHUB_WORKSPACE/diy-offload.sh" 调用，
+# 补丁等仓库附属文件按脚本自身所在目录定位（cwd 此时是 openwrt/）。
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 
 TARGET_DIR="target/linux/rtl9617c"
 
@@ -59,6 +63,88 @@ if grep -q '^CONFIG_RTL9617C_NI=y' "$KCFG"; then
   echo "✅ 网络接口：CONFIG_RTL9617C_NI=y（多队列硬件 RSS 才有意义）"
 else
   echo "::warning::CONFIG_RTL9617C_NI 不是 y，硬件 RSS 可能不可用（不阻断）"
+fi
+
+# ---------------------------------------------------------------
+# A3. FE WAN 桥接学习诊断 + 启动回放补丁（仅 ImmortalWrt 主树）
+#
+# 背景：XG-PON + 外部主路由 PPPoE 的纯二层透传桥（lan1 <-> pon0）下，
+# FE state 长期 bridge_flows=0、resources 全空，而驱动各学习失败点都
+# 静默回退软件桥，外部无法判断卡在哪一关。本补丁：
+#   1) 每个未进入硬件学习的关口加原子计数，只读暴露到
+#      /sys/kernel/debug/rtl9617c_fe_bridge/stats，并记录最近一次负 errno；
+#   2) FE 为内置且 probe/端口绑定晚于物理口 UP 时，start 末尾在 rtnl 下
+#      幂等回放一次 ingress 钩子挂载（hook_dev 自带按 netdev 去重）。
+# 所有观测钩子均保持 NF_ACCEPT，学不会仍走原软件桥，fail-open 不断网。
+#
+# 补丁按 crysister/rtl9617c-immortalwrt 71c78e1d 上下文生成；若上游改动
+# 导致无法干净应用，直接红叉终止，避免产出“编译成功但无诊断能力”的固件。
+# ---------------------------------------------------------------
+FE_BRIDGE_REL="$(find "$TARGET_DIR" \
+  -path '*/drivers/net/ethernet/realtek/rtl9617c/fe/fe_bridge.c' \
+  -print -quit 2>/dev/null || true)"
+FE_BRIDGE_PATCH="$SCRIPT_DIR/patches/rtl9617c/0001-rtl9617c-fe-bridge-diag-replay.patch"
+IS_IW_TREE=0
+if [ -f feeds.conf.default ] && grep -qi 'immortalwrt' feeds.conf.default; then
+  IS_IW_TREE=1
+fi
+
+if [ "$IS_IW_TREE" = "1" ]; then
+  if [ -z "$FE_BRIDGE_REL" ] || [ ! -f "$FE_BRIDGE_REL" ]; then
+    echo "::error::在 $TARGET_DIR 下找不到 fe/fe_bridge.c，无法应用 FE 桥接诊断补丁（上游目录结构可能已变）"
+    exit 1
+  fi
+
+  if grep -q 'rtl_fe_bs_inc' "$FE_BRIDGE_REL"; then
+    echo "ℹ️ FE 桥接诊断补丁已存在于 $(basename "$FE_BRIDGE_REL")，跳过重复应用"
+  else
+    if [ ! -f "$FE_BRIDGE_PATCH" ]; then
+      echo "::error::缺少补丁文件 $FE_BRIDGE_PATCH"
+      exit 1
+    fi
+
+    # 补丁路径里带 files-6.18；若上游内核小版本目录变化（如 files-6.19），
+    # 按实际目录名改写补丁头再尝试，上下文不匹配仍会在 apply 阶段失败。
+    PATCH_USE="$FE_BRIDGE_PATCH"
+    FE_VER_DIR="$(printf '%s\n' "$FE_BRIDGE_REL" | \
+      sed -n "s#^${TARGET_DIR}/\(files-[^/]*\)/.*#\1#p")"
+    PATCH_TMP=""
+    if [ -n "$FE_VER_DIR" ] && [ "$FE_VER_DIR" != "files-6.18" ]; then
+      PATCH_TMP="$(mktemp --suffix=.patch)"
+      sed "s#files-6\\.18#${FE_VER_DIR}#g" "$FE_BRIDGE_PATCH" > "$PATCH_TMP"
+      PATCH_USE="$PATCH_TMP"
+      echo "ℹ️ 内核版本目录为 $FE_VER_DIR，已按此改写补丁路径后尝试应用"
+    fi
+
+    APPLY_OK=0
+    APPLY_LOG="$(mktemp)"
+    # 先严格应用；若仅续行缩进/tab 被归一导致上下文空白不一致，再忽略空白匹配。
+    # C 语义不依赖这些续行对齐，新增行缩进风格不影响编译与运行。
+    if git apply --check -p1 "$PATCH_USE" >>"$APPLY_LOG" 2>&1 && \
+       git apply -p1 "$PATCH_USE" >>"$APPLY_LOG" 2>&1; then
+      APPLY_OK=1
+    elif git apply --ignore-whitespace --check -p1 "$PATCH_USE" >>"$APPLY_LOG" 2>&1 && \
+         git apply --ignore-whitespace -p1 "$PATCH_USE" >>"$APPLY_LOG" 2>&1; then
+      echo "ℹ️ 补丁存在上下文空白差异，已按忽略空白方式应用"
+      APPLY_OK=1
+    elif command -v patch >/dev/null 2>&1 && \
+         patch -p1 -l < "$PATCH_USE" >>"$APPLY_LOG" 2>&1; then
+      # -l 忽略输入与上下文的空白差异；能写入即视为成功（patch 失败会留 reject 并返回非 0）
+      APPLY_OK=1
+    fi
+
+    if [ "$APPLY_OK" != "1" ]; then
+      echo "::error::FE 桥接诊断补丁无法干净应用（上游 fe_bridge.c 可能已更新）。为避免产出无法定位桥接卸载的固件，终止本次编译。"
+      tail -n 40 "$APPLY_LOG" | sed 's/^/::error::  /' || true
+      rm -f "$APPLY_LOG" "$PATCH_TMP"
+      exit 1
+    fi
+    rm -f "$APPLY_LOG" "$PATCH_TMP"
+    echo "✅ 已应用 FE 桥接诊断/启动回放补丁：$FE_BRIDGE_REL"
+    echo "   刷后只读节点：/sys/kernel/debug/rtl9617c_fe_bridge/stats"
+  fi
+else
+  echo "ℹ️ 非 ImmortalWrt 主树（feeds.conf.default 无 immortalwrt 标识），跳过 FE 桥接诊断补丁"
 fi
 
 # ---------------------------------------------------------------
