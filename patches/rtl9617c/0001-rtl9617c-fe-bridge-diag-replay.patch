@@ -1,0 +1,541 @@
+--- a/target/linux/rtl9617c/files-6.18/drivers/net/ethernet/realtek/rtl9617c/fe/fe_bridge.c
++++ b/target/linux/rtl9617c/files-6.18/drivers/net/ethernet/realtek/rtl9617c/fe/fe_bridge.c
+@@ -15,6 +15,8 @@
+ #include <linux/skbuff.h>
+ #include <linux/spinlock.h>
+ #include <linux/unaligned.h>
++#include <linux/debugfs.h>
++#include <linux/seq_file.h>
+ #include <net/net_namespace.h>
+ #include <net/pkt_cls.h>
+ #include <net/switchdev.h>
+@@ -26,6 +28,94 @@
+ 
+ #define FE_BRIDGE_PENDING	256
+ #define FE_PPPOE_VER_TYPE	0x11
++
++/* Diagnostic drop/advance counters. Every non-offloaded frame keeps the
++ * existing NF_ACCEPT verdict; these only record which gate returned.
++ */
++enum rtl_fe_bridge_stat {
++	BS_ING_DISABLED = 0,
++	BS_ING_NOBIND,
++	BS_ING_TC,
++	BS_ING_GSO,
++	BS_ING_FRAME,
++	BS_ING_PON_GEM,
++	BS_ING_OK,
++	BS_CAP_DISABLED,
++	BS_CAP_GSO,
++	BS_CAP_NOIN,
++	BS_CAP_FRAME,
++	BS_CAP_NOMASTER,
++	BS_CAP_VID,
++	BS_CAP_NOWIRE,
++	BS_CAP_EPOCH,
++	BS_CAP_WIREPORT,
++	BS_CAP_LOWER,
++	BS_CAP_OK,
++	BS_FWD_NOSAVED,
++	BS_FWD_FRAME,
++	BS_FWD_LOWER,
++	BS_FWD_BRDEV,
++	BS_FWD_MISMATCH,
++	BS_FWD_QUEUE,
++	BS_LRN_ATTEMPTS,
++	BS_LRN_EPOCH,
++	BS_LRN_LOWER,
++	BS_LRN_PORTS,
++	BS_LRN_PORTFIND,
++	BS_LRN_MCAST,
++	BS_LRN_KNOWN,
++	BS_LRN_VLAN,
++	BS_LRN_ITU,
++	BS_LRN_NOSPACE,
++	BS_LRN_INSTALL,
++	BS_LRN_OK,
++	BS_HOOK_ADD,
++	BS_HOOK_KNOWN_MISS,
++	BS_REPLAY,
++	BS_MAX,
++};
++
++static const char *const rtl_fe_bridge_stat_name[BS_MAX] = {
++	[BS_ING_DISABLED]	= "ing_disabled",
++	[BS_ING_NOBIND]		= "ing_no_bindings",
++	[BS_ING_TC]		= "ing_tc_unsupported",
++	[BS_ING_GSO]		= "ing_gso",
++	[BS_ING_FRAME]		= "ing_frame_parse_fail",
++	[BS_ING_PON_GEM]	= "ing_pon_gem_stamped",
++	[BS_ING_OK]		= "ing_saved",
++	[BS_CAP_DISABLED]	= "cap_disabled",
++	[BS_CAP_GSO]		= "cap_gso",
++	[BS_CAP_NOIN]		= "cap_no_in_dev",
++	[BS_CAP_FRAME]		= "cap_frame_parse_fail",
++	[BS_CAP_NOMASTER]	= "cap_no_bridge_master",
++	[BS_CAP_VID]		= "cap_vid_unresolved",
++	[BS_CAP_NOWIRE]		= "cap_no_wire_ext",
++	[BS_CAP_EPOCH]		= "cap_epoch_mismatch",
++	[BS_CAP_WIREPORT]	= "cap_wire_already_captured",
++	[BS_CAP_LOWER]		= "cap_lower_mismatch",
++	[BS_CAP_OK]		= "cap_saved",
++	[BS_FWD_NOSAVED]	= "fwd_no_capture",
++	[BS_FWD_FRAME]		= "fwd_frame_parse_fail",
++	[BS_FWD_LOWER]		= "fwd_lower_fail",
++	[BS_FWD_BRDEV]		= "fwd_no_bridge",
++	[BS_FWD_MISMATCH]	= "fwd_flow_mismatch",
++	[BS_FWD_QUEUE]		= "fwd_queued",
++	[BS_LRN_ATTEMPTS]	= "learn_attempts",
++	[BS_LRN_EPOCH]		= "learn_epoch_stale",
++	[BS_LRN_LOWER]		= "learn_lower_mismatch",
++	[BS_LRN_PORTS]		= "learn_fdb_or_state_miss",
++	[BS_LRN_PORTFIND]	= "learn_port_resolve_fail",
++	[BS_LRN_MCAST]		= "learn_mcast_ineligible",
++	[BS_LRN_KNOWN]		= "learn_already_installed",
++	[BS_LRN_VLAN]		= "learn_vlan_tpid_fail",
++	[BS_LRN_ITU]		= "learn_itu_fail",
++	[BS_LRN_NOSPACE]	= "learn_table_full",
++	[BS_LRN_INSTALL]	= "learn_install_fail",
++	[BS_LRN_OK]		= "learn_installed",
++	[BS_HOOK_ADD]		= "hook_netdev_added",
++	[BS_HOOK_KNOWN_MISS]	= "hook_port_not_known",
++	[BS_REPLAY]		= "hook_replay_on_start",
++};
+ 
+ static unsigned int learned_max = 16384;
+ module_param(learned_max, uint, 0644);
+@@ -88,9 +178,27 @@
+ 	atomic_t flush;
+ 	unsigned int learned;
+ 	u64 drops;
++	atomic64_t stats[BS_MAX];
++	int last_err;
++	u32 last_err_stage;
++	struct dentry *dbgdir;
+ 	bool stopping;
+ 	struct rtl_fe_bridge_packet pending[FE_BRIDGE_PENDING];
+ };
++
++static inline void rtl_fe_bs_inc(struct rtl_fe_bridge *bridge,
++				enum rtl_fe_bridge_stat stat)
++{
++	if (likely(bridge))
++		atomic64_inc(&bridge->stats[stat]);
++}
++
++static void rtl_fe_bs_err(struct rtl_fe_bridge *bridge,
++			  enum rtl_fe_bridge_stat stage, int err)
++{
++	bridge->last_err_stage = stage;
++	WRITE_ONCE(bridge->last_err, err);
++}
+ 
+ static struct net_device *rtl_fe_bridge_lower(struct net_device *dev,
+ 					      struct rtl9617c_bridge_frame *frame,
+@@ -243,10 +351,26 @@
+ 	const struct rtl9617c_bridge_frame *received;
+ 	struct rtl_fe_bridge *bridge = priv;
+ 
+-	if (!rtl_fe_is_enabled(bridge->fe) || !rtl_fe_has_bindings(bridge->fe) ||
+-	    !tc_can_offload(state->in) || skb_is_gso(skb) ||
+-	    rtl_fe_bridge_frame(skb, &frame))
+-		return NF_ACCEPT;
++	if (!rtl_fe_is_enabled(bridge->fe)) {
++		rtl_fe_bs_inc(bridge, BS_ING_DISABLED);
++		return NF_ACCEPT;
++	}
++	if (!rtl_fe_has_bindings(bridge->fe)) {
++		rtl_fe_bs_inc(bridge, BS_ING_NOBIND);
++		return NF_ACCEPT;
++	}
++	if (!tc_can_offload(state->in)) {
++		rtl_fe_bs_inc(bridge, BS_ING_TC);
++		return NF_ACCEPT;
++	}
++	if (skb_is_gso(skb)) {
++		rtl_fe_bs_inc(bridge, BS_ING_GSO);
++		return NF_ACCEPT;
++	}
++	if (rtl_fe_bridge_frame(skb, &frame)) {
++		rtl_fe_bs_inc(bridge, BS_ING_FRAME);
++		return NF_ACCEPT;
++	}
+ 
+ 	frame.ingress = state->in->ifindex;
+ 	frame.epoch = atomic_read(&bridge->epoch);
+@@ -256,10 +380,13 @@
+ 		frame.pon_generation = received->pon_generation;
+ 		frame.tags = received->tags;
+ 		memcpy(frame.tag, received->tag, sizeof(frame.tag));
++		rtl_fe_bs_inc(bridge, BS_ING_PON_GEM);
+ 	}
+ 	saved = skb_ext_add(skb, SKB_EXT_RTL9617C_BRIDGE);
+-	if (saved)
++	if (saved) {
+ 		*saved = frame;
++		rtl_fe_bs_inc(bridge, BS_ING_OK);
++	}
+ 	return NF_ACCEPT;
+ }
+ 
+@@ -305,8 +432,10 @@
+ 	mutex_lock(&bridge->fe->lock);
+ 	known = rtl_fe_port_find(bridge->fe, dev);
+ 	mutex_unlock(&bridge->fe->lock);
+-	if (!known)
++	if (!known) {
++		rtl_fe_bs_inc(bridge, BS_HOOK_KNOWN_MISS);
+ 		return;
++	}
+ 
+ 	hook = kzalloc(sizeof(*hook), GFP_KERNEL);
+ 	if (!hook)
+@@ -336,6 +465,7 @@
+ 		}
+ 	}
+ 	list_add_tail(&hook->list, &bridge->ingress_hooks);
++	rtl_fe_bs_inc(bridge, BS_HOOK_ADD);
+ }
+ 
+ static unsigned int rtl_fe_bridge_capture(void *priv, struct sk_buff *skb,
+@@ -348,30 +478,58 @@
+ 	struct net_device *brdev, *lower;
+ 	u16 protocol;
+ 
+-	if (!rtl_fe_is_enabled(bridge->fe) || !rtl_fe_has_bindings(bridge->fe) ||
+-	    skb_is_gso(skb) || !state->in ||
+-	    rtl_fe_bridge_frame(skb, &frame))
+-		return NF_ACCEPT;
++	if (!rtl_fe_is_enabled(bridge->fe) ||
++	    !rtl_fe_has_bindings(bridge->fe)) {
++		rtl_fe_bs_inc(bridge, BS_CAP_DISABLED);
++		return NF_ACCEPT;
++	}
++	if (skb_is_gso(skb)) {
++		rtl_fe_bs_inc(bridge, BS_CAP_GSO);
++		return NF_ACCEPT;
++	}
++	if (!state->in) {
++		rtl_fe_bs_inc(bridge, BS_CAP_NOIN);
++		return NF_ACCEPT;
++	}
++	if (rtl_fe_bridge_frame(skb, &frame)) {
++		rtl_fe_bs_inc(bridge, BS_CAP_FRAME);
++		return NF_ACCEPT;
++	}
+ 
+ 	frame.port = state->in->ifindex;
+ 	brdev = netdev_master_upper_dev_get_rcu(state->in);
+-	if (!brdev || !netif_is_bridge_master(brdev))
+-		return NF_ACCEPT;
++	if (!brdev || !netif_is_bridge_master(brdev)) {
++		rtl_fe_bs_inc(bridge, BS_CAP_NOMASTER);
++		return NF_ACCEPT;
++	}
+ 	if (br_vlan_enabled(brdev)) {
+ 		br_vlan_get_proto(brdev, &protocol);
+ 		if (frame.tags && frame.tag[0].protocol == protocol)
+ 			frame.vid = frame.tag[0].tci & VLAN_VID_MASK;
+-		if (!frame.vid && br_vlan_get_pvid_rcu(state->in, &frame.vid))
++		if (!frame.vid && br_vlan_get_pvid_rcu(state->in, &frame.vid)) {
++			rtl_fe_bs_inc(bridge, BS_CAP_VID);
+ 			return NF_ACCEPT;
++		}
+ 	}
+ 
+ 	wire = skb_ext_find(skb, SKB_EXT_RTL9617C_BRIDGE);
+-	if (!wire || wire->epoch != (u32)atomic_read(&bridge->epoch) ||
+-	    wire->port)
+-		return NF_ACCEPT;
++	if (!wire) {
++		rtl_fe_bs_inc(bridge, BS_CAP_NOWIRE);
++		return NF_ACCEPT;
++	}
++	if (wire->epoch != (u32)atomic_read(&bridge->epoch)) {
++		rtl_fe_bs_inc(bridge, BS_CAP_EPOCH);
++		return NF_ACCEPT;
++	}
++	if (wire->port) {
++		rtl_fe_bs_inc(bridge, BS_CAP_WIREPORT);
++		return NF_ACCEPT;
++	}
+ 	lower = rtl_fe_bridge_lower(state->in, &unwrapped, skb->priority);
+-	if (!lower || lower->ifindex != wire->ingress)
+-		return NF_ACCEPT;
++	if (!lower || lower->ifindex != wire->ingress) {
++		rtl_fe_bs_inc(bridge, BS_CAP_LOWER);
++		return NF_ACCEPT;
++	}
+ 	frame.ingress = wire->ingress;
+ 	frame.epoch = wire->epoch;
+ 	frame.pon_gem = wire->pon_gem;
+@@ -379,8 +537,10 @@
+ 	frame.tags = wire->tags;
+ 	memcpy(frame.tag, wire->tag, sizeof(frame.tag));
+ 	saved = skb_ext_add(skb, SKB_EXT_RTL9617C_BRIDGE);
+-	if (saved)
++	if (saved) {
+ 		*saved = frame;
++		rtl_fe_bs_inc(bridge, BS_CAP_OK);
++	}
+ 	return NF_ACCEPT;
+ }
+ 
+@@ -395,14 +555,25 @@
+ 
+ 	saved = skb_ext_find(skb, SKB_EXT_RTL9617C_BRIDGE);
+ 	if (!saved || !saved->port || !state->out ||
+-	    saved->epoch != (u32)atomic_read(&bridge->epoch) ||
+-	    rtl_fe_bridge_frame(skb, &packet.output))
+-		return NF_ACCEPT;
++	    saved->epoch != (u32)atomic_read(&bridge->epoch)) {
++		rtl_fe_bs_inc(bridge, BS_FWD_NOSAVED);
++		return NF_ACCEPT;
++	}
++	if (rtl_fe_bridge_frame(skb, &packet.output)) {
++		rtl_fe_bs_inc(bridge, BS_FWD_FRAME);
++		return NF_ACCEPT;
++	}
+ 
+ 	lower = rtl_fe_bridge_lower(state->out, &packet.output, skb->priority);
++	if (!lower) {
++		rtl_fe_bs_inc(bridge, BS_FWD_LOWER);
++		return NF_ACCEPT;
++	}
+ 	brdev = netdev_master_upper_dev_get_rcu(state->out);
+-	if (!lower || !brdev || !netif_is_bridge_master(brdev))
+-		return NF_ACCEPT;
++	if (!brdev || !netif_is_bridge_master(brdev)) {
++		rtl_fe_bs_inc(bridge, BS_FWD_BRDEV);
++		return NF_ACCEPT;
++	}
+ 
+ 	packet.input = *saved;
+ 	packet.output.port = state->out->ifindex;
+@@ -414,14 +585,17 @@
+ 	    packet.input.session != packet.output.session ||
+ 	    packet.input.ppp_protocol != packet.output.ppp_protocol ||
+ 	    !ether_addr_equal(packet.input.source, packet.output.source) ||
+-	    !ether_addr_equal(packet.input.destination, packet.output.destination))
+-		return NF_ACCEPT;
++	    !ether_addr_equal(packet.input.destination, packet.output.destination)) {
++		rtl_fe_bs_inc(bridge, BS_FWD_MISMATCH);
++		return NF_ACCEPT;
++	}
+ 
+ 	spin_lock_bh(&bridge->pending_lock);
+ 	next = (bridge->write + 1) % FE_BRIDGE_PENDING;
+ 	if (next != bridge->read && maybe_get_net(packet.net)) {
+ 		bridge->pending[bridge->write] = packet;
+ 		bridge->write = next;
++		rtl_fe_bs_inc(bridge, BS_FWD_QUEUE);
+ 	}
+ 	spin_unlock_bh(&bridge->pending_lock);
+ 	mod_delayed_work(system_wq, &bridge->work, 0);
+@@ -497,21 +671,30 @@
+ 	unsigned int i;
+ 	int ret;
+ 
+-	if (in->epoch != (u32)atomic_read(&bridge->epoch))
++	if (in->epoch != (u32)atomic_read(&bridge->epoch)) {
++		rtl_fe_bs_inc(bridge, BS_LRN_EPOCH);
+ 		return -ENOENT;
++	}
+ 	in_dev = __dev_get_by_index(packet->net, packet->ingress);
+ 	lower = in_dev ? rtl_fe_bridge_lower(in_dev, &unwrapped, 0) : NULL;
+-	if (!lower || lower->ifindex != in->ingress ||
+-	    !rtl_fe_bridge_ports(packet->net, packet->bridge, packet->ingress,
++	if (!lower || lower->ifindex != in->ingress) {
++		rtl_fe_bs_inc(bridge, BS_LRN_LOWER);
++		return -ENOENT;
++	}
++	if (!rtl_fe_bridge_ports(packet->net, packet->bridge, packet->ingress,
+ 				 out->port, in->source, in->destination,
+-				 packet->vid, mcast))
++				 packet->vid, mcast)) {
++		rtl_fe_bs_inc(bridge, BS_LRN_PORTS);
+ 		return -ENOENT;
++	}
+ 
+ 	data.input = rtl_fe_port_find(fe, __dev_get_by_index(packet->net, in->ingress));
+ 	data.output = rtl_fe_port_find(fe, __dev_get_by_index(packet->net,
+ 						      packet->egress));
+-	if (!data.input || !data.output || data.input == data.output || in->tags > 2)
++	if (!data.input || !data.output || data.input == data.output || in->tags > 2) {
++		rtl_fe_bs_inc(bridge, BS_LRN_PORTFIND);
+ 		return -EOPNOTSUPP;
++	}
+ 	if (mcast) {
+ 		struct net_device *brdev = __dev_get_by_index(packet->net,
+ 							      packet->bridge);
+@@ -520,23 +703,33 @@
+ 		struct net_device *out_port = __dev_get_by_index(packet->net,
+ 							 out->port);
+ 
+-		if (rtl_fe_bridge_host_joined(brdev, in->destination))
++		if (rtl_fe_bridge_host_joined(brdev, in->destination)) {
++			rtl_fe_bs_inc(bridge, BS_LRN_MCAST);
+ 			return -EOPNOTSUPP;
++		}
+ 		if (!rtl_fe_mcast_lookup_hw(fe, packet->net, packet->bridge,
+ 					    in->destination, packet->vid,
+-					    &mcast_hw_index, &mcast_ports))
++					    &mcast_hw_index, &mcast_ports)) {
++			rtl_fe_bs_inc(bridge, BS_LRN_MCAST);
+ 			return -ENOENT;
+-		if (fe->itu_netdev && data.output->netdev == fe->itu_netdev)
++		}
++		if (fe->itu_netdev && data.output->netdev == fe->itu_netdev) {
++			rtl_fe_bs_inc(bridge, BS_LRN_MCAST);
+ 			return -EOPNOTSUPP;
++		}
+ 		if ((in->tags != out->tags ||
+ 		     memcmp(in->tag, out->tag, sizeof(in->tag))) &&
+ 		    !rtl_fe_bridge_mcast_egress_uniform(brdev, in_port,
+-							out_port))
++							out_port)) {
++			rtl_fe_bs_inc(bridge, BS_LRN_MCAST);
+ 			return -EOPNOTSUPP;
++		}
+ 		data.action.mcast = true;
+ 	}
+-	if (rtl_fe_bridge_known(fe, &data, packet))
++	if (rtl_fe_bridge_known(fe, &data, packet)) {
++		rtl_fe_bs_inc(bridge, BS_LRN_KNOWN);
+ 		return 0;
++	}
+ 
+ 	data.key = (struct rtl_fe_key){
+ 		.ingress = data.input->source,
+@@ -567,8 +760,11 @@
+ 	data.vlan_count = in->tags;
+ 	for (i = 0; i < in->tags; i++) {
+ 		ret = rtl_fe_vlan_tpid(htons(in->tag[i].protocol));
+-		if (ret < 0)
++		if (ret < 0) {
++			rtl_fe_bs_inc(bridge, BS_LRN_VLAN);
++			rtl_fe_bs_err(bridge, BS_LRN_VLAN, ret);
+ 			return ret;
++		}
+ 		data.vlan[i] = (struct rtl_fe_vlan){
+ 			.vid = in->tag[i].tci & VLAN_VID_MASK,
+ 			.tpid = ret,
+@@ -581,8 +777,11 @@
+ 			       memcmp(in->tag, out->tag, sizeof(in->tag));
+ 	for (i = 0; i < out->tags; i++) {
+ 		ret = rtl_fe_vlan_tpid(htons(out->tag[i].protocol));
+-		if (ret < 0)
++		if (ret < 0) {
++			rtl_fe_bs_inc(bridge, BS_LRN_VLAN);
++			rtl_fe_bs_err(bridge, BS_LRN_VLAN, ret);
+ 			return ret;
++		}
+ 		data.action.vlan[i] = (struct rtl_fe_vlan){
+ 			.vid = out->tag[i].tci & VLAN_VID_MASK,
+ 			.tpid = ret,
+@@ -592,20 +791,28 @@
+ 	}
+ 
+ 	ret = rtl_fe_itu_learn(&data, in->pon_gem, in->pon_generation);
+-	if (ret)
++	if (ret) {
++		rtl_fe_bs_inc(bridge, BS_LRN_ITU);
++		rtl_fe_bs_err(bridge, BS_LRN_ITU, ret);
+ 		return ret;
++	}
+ 
+ 	data.ethernet_bytes = ETH_HLEN + VLAN_HLEN * data.action.vlan_count +
+ 			      (data.pppoe_input ? 8 : 0);
+ 	if (bridge->learned >= learned_max) {
+ 		bridge->drops++;
++		rtl_fe_bs_inc(bridge, BS_LRN_NOSPACE);
+ 		return -ENOSPC;
+ 	}
+ 
+ 	ret = rtl_fe_install(data.input, &data, 0, &flow);
+-	if (ret)
++	if (ret) {
++		rtl_fe_bs_inc(bridge, BS_LRN_INSTALL);
++		rtl_fe_bs_err(bridge, BS_LRN_INSTALL, ret);
+ 		return ret;
+-
++	}
++
++	rtl_fe_bs_inc(bridge, BS_LRN_OK);
+ 	bridge->learned++;
+ 	flow->learned = true;
+ 	flow->mcast = mcast;
+@@ -814,6 +1021,7 @@
+ 		bridge->read = (bridge->read + 1) % FE_BRIDGE_PENDING;
+ 		spin_unlock_bh(&bridge->pending_lock);
+ 
++		rtl_fe_bs_inc(bridge, BS_LRN_ATTEMPTS);
+ 		rtl_fe_bridge_learn(bridge, &packet);
+ 		put_net(packet.net);
+ 	}
+@@ -1016,6 +1224,31 @@
+ 		kfree(flush);
+ 	}
+ }
++
++static int rtl_fe_bridge_stats_show(struct seq_file *s, void *unused)
++{
++	struct rtl_fe_bridge *bridge = s->private;
++	unsigned int i;
++
++	if (!bridge)
++		return 0;
++
++	for (i = 0; i < BS_MAX; i++) {
++		if (rtl_fe_bridge_stat_name[i])
++			seq_printf(s, "%s=%lld\n",
++				    rtl_fe_bridge_stat_name[i],
++				    (long long)atomic64_read(&bridge->stats[i]));
++	}
++	if (bridge->last_err_stage &&
++	    bridge->last_err_stage < BS_MAX &&
++	    rtl_fe_bridge_stat_name[bridge->last_err_stage]) {
++		seq_printf(s, "last_error_stage=%s\nlast_error=%d\n",
++			   rtl_fe_bridge_stat_name[bridge->last_err_stage],
++			   READ_ONCE(bridge->last_err));
++	}
++	return 0;
++}
++DEFINE_SHOW_ATTRIBUTE(rtl_fe_bridge_stats);
+ 
+ struct rtl_fe_bridge *rtl_fe_bridge_start(struct rtl_fe *fe)
+ {
+@@ -1059,6 +1292,25 @@
+ 	ret = register_netdevice_notifier(&bridge->netdev_nb);
+ 	if (ret)
+ 		goto unregister_blocking;
++
++	/* The netdevice notifier replays REGISTER but not a later UP for ports
++	 * that were already running when the FE came up (built-in NI/PON).
++	 * Replay hook attachment once under rtnl so lan/pon ingress probes are
++	 * not missed. hook_dev() is idempotent and only attaches to FE ports.
++	 */
++	rtnl_lock();
++	{
++		struct net_device *dev;
++
++		for_each_netdev(&init_net, dev)
++			rtl_fe_bridge_hook_dev(bridge, dev, true);
++	}
++	rtnl_unlock();
++	rtl_fe_bs_inc(bridge, BS_REPLAY);
++
++	bridge->dbgdir = debugfs_create_dir("rtl9617c_fe_bridge", NULL);
++	debugfs_create_file("stats", 0444, bridge->dbgdir, bridge,
++			    &rtl_fe_bridge_stats_fops);
+ 	return bridge;
+ 
+ unregister_blocking:
+@@ -1087,6 +1339,7 @@
+ 	unregister_switchdev_notifier(&bridge->switchdev_nb);
+ 	cancel_delayed_work_sync(&bridge->work);
+ 	rtl_fe_bridge_drain(bridge);
++	debugfs_remove_recursive(bridge->dbgdir);
+ 	mutex_lock(&bridge->fe->lock);
+ 	bridge->fe->bridge = NULL;
+ 	mutex_unlock(&bridge->fe->lock);
