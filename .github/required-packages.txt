@@ -25,6 +25,11 @@ kmod-nft-offload
 kmod-nft-tproxy
 kmod-wireguard
 kmod-tcp-bbr
+# 内置 LuCI 应用（同源编译，详见 configs/rtl9617c.config 第 7 节）
+luci-app-wol
+etherwake
+luci-app-filemanager
+luci-proto-wireguard
 # 防撞车：不启用 tailscale、完整版 sing-box、Airoha 平台包及与 qos-v2 互斥的 qos v1
 !tailscale
 !luci-app-tailscale-community

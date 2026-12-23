@@ -4,7 +4,8 @@
 #   1) 默认时区 Asia/Shanghai (CST-8)
 #   2) 若带了 files/www/iptv.m3u8 则校验（本仓库默认不带）
 #   3) 隐藏 系统 → 插件（admin/system/plugins）内置 Plugins 菜单
-#   4) 对齐 luci-app-wol 与 luci-base 的 HostHints 前端 API
+#   4) 下线在线 luci 软件源（界面插件只随固件同源编译）
+#   5) 对齐 luci-app-wol 与 luci-base 的 HostHints 前端 API
 #
 # 除下面这几项，其余保持上游默认：不改 LAN 地址、不改主机名、不改主题、不加版本后缀。
 set -euo pipefail
@@ -49,6 +50,24 @@ PY
   done <<< "$MENU_FILES"
 else
   echo "ℹ️ 未找到定义 $PLUGIN_MENU_KEY 的 menu.d 文件（上游结构可能已变）"
+fi
+
+# ---------------------------------------------------------------
+# 下线在线 luci 软件源：镜像内的 luci-base/模块随钉点 feed 同源编译，
+# 而上游 snapshots 在线源是滚动 HEAD，在线 apk 装到的新版 luci 界面包
+# 会调用旧底座没有的前端 API，页面报 "xxx is not a function"。
+# 把 include/feeds.mk 生成 distfeeds 的 feed 列表里的 luci 过滤掉，
+# 在线源不再生成 luci/packages.adb 行；base/packages/routing 等命令行
+# 工具源保留。界面插件只能随固件同源编译进入镜像。
+# ---------------------------------------------------------------
+FEEDS_MK="include/feeds.mk"
+if [ -f "$FEEDS_MK" ]; then
+  BEFORE="$(grep -c '\$(foreach feed,\$(FEEDS_AVAILABLE),' "$FEEDS_MK" || true)"
+  sed -i 's/\$(foreach feed,\$(FEEDS_AVAILABLE),/$(foreach feed,$(filter-out luci,$(FEEDS_AVAILABLE)),/g' "$FEEDS_MK"
+  AFTER="$(grep -c 'filter-out luci' "$FEEDS_MK" || true)"
+  echo "✅ distfeeds 在线源不再生成 luci feed 行（匹配 ${BEFORE} 处，替换 ${AFTER} 处）"
+else
+  echo "::warning::未找到 $FEEDS_MK，跳过在线 luci 源下线"
 fi
 
 # ---------------------------------------------------------------
