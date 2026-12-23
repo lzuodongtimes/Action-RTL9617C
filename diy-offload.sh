@@ -10,6 +10,8 @@
 #        2) FullCone NAT（路由模式）
 #        3) 转发面调优：conntrack 上限 64K、netdev backlog、BBR/fq、RFS steering_flows 64K
 #        4) 关掉 bridge-nf-call-*：不让 L2 帧被拉进 netfilter（桥接场景上传掉速的常见头号原因）
+#        5) L2 桥接 flow block 绑定：给透传桥 LAN 侧端口补一个 offload flowtable，
+#           否则 rtl_fe_install() 恒因 -EOPNOTSUPP 拒装，bridge_flows 永远为 0
 #
 # 不改上游任何脚本、不改 LAN 地址/主机名；用户已改过的 /etc/config 在保留配置升级时
 # 会被这里的 uci-defaults 重新校正一次（这是 offload 版的预期行为）。
@@ -206,9 +208,32 @@ exit 0
 UCI
 chmod +x files/etc/uci-defaults/94-rtl-offload
 
+# B4. L2 桥接硬件卸载的 flow block 绑定（透传桥 LAN 侧）
+#
+# 背景：FE 的桥接学习要求规则两端端口都已注册 CLSACT_INGRESS flow block
+#       （rtl_fe_port_ready() 判 port->bindings 非 0），否则 rtl_fe_install()
+#       直接返回 -EOPNOTSUPP，学到的桥接规则永远进不了硬件，bridge_flows 恒为 0。
+#       fw4 只给防火墙 zone 内的设备建 flowtable；纯二层透传桥（br-wan =
+#       lan1 + pon0）两侧都不在 zone 里（pon0 仅因 IPTV 子接口被一并带上），
+#       所以 LAN 侧必须显式补一个带 flags offload 的 flowtable。
+#       该 flowtable 不挂任何 rule，只用于让端口注册 flow block，不改变转发
+#       语义；fw4 每次重载会 flush 并重新 include 本片段，绑定自动恢复。
+#       换桥接成员口（例如改用 lan4 作 WAN）时同步改 devices 列表。
+mkdir -p files/etc/nftables.d
+cat > files/etc/nftables.d/95-rtl9617c-lan1-offload.nft <<'NFT'
+# rtl9617c: 为透传桥 LAN 侧端口注册 CLSACT_INGRESS flow block，
+# 使 FE 桥接卸载（bridge_flows）能够落地。改桥接成员口时同步改这里。
+flowtable ft_l2wan {
+	hook ingress priority filter
+	devices = { "lan1" }
+	flags offload
+}
+NFT
+
 echo "✅ 已写入 files/etc/sysctl.d/99-rtl-offload.conf"
 echo "✅ 已写入 files/etc/modprobe.d/30-rtl-offload.conf"
 echo "✅ 已写入 files/etc/uci-defaults/94-rtl-offload（flow_offloading(_hw)=1 / fullcone / steering_flows=65536）"
+echo "✅ 已写入 files/etc/nftables.d/95-rtl9617c-lan1-offload.nft（L2 桥接 flow block 绑定）"
 echo "=========================================="
 echo "diy-offload.sh 完成"
 echo "=========================================="
