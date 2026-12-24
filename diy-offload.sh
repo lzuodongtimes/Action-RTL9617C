@@ -12,6 +12,7 @@
 #        4) 关掉 bridge-nf-call-*：不让 L2 帧被拉进 netfilter（桥接场景上传掉速的常见头号原因）
 #        5) L2 桥接 flow block 绑定：给透传桥 LAN 侧端口补一个 offload flowtable，
 #           否则 rtl_fe_install() 恒因 -EOPNOTSUPP 拒装，bridge_flows 永远为 0
+#        6) 开机链 fail-open：同步硬件初始化加超时、末尾补拉服务、电源灯打点
 #
 # 不改上游任何脚本、不改 LAN 地址/主机名；用户已改过的 /etc/config 在保留配置升级时
 # 会被这里的 uci-defaults 重新校正一次（这是 offload 版的预期行为）。
@@ -113,7 +114,7 @@ if [ "$IS_IW_TREE" = "1" ]; then
     PATCH_TMP=""
     if [ -n "$FE_VER_DIR" ] && [ "$FE_VER_DIR" != "files-6.18" ]; then
       PATCH_TMP="$(mktemp --suffix=.patch)"
-      sed "s#files-6\\.18#${FE_VER_DIR}#g" "$FE_BRIDGE_PATCH" > "$PATCH_TMP"
+      sed "s#files-6\.18#${FE_VER_DIR}#g" "$FE_BRIDGE_PATCH" > "$PATCH_TMP"
       PATCH_USE="$PATCH_TMP"
       echo "ℹ️ 内核版本目录为 $FE_VER_DIR，已按此改写补丁路径后尝试应用"
     fi
@@ -229,6 +230,74 @@ flowtable ft_l2wan {
 	flags offload
 }
 NFT
+
+# B5. 开机链 fail-open + 阶段打点
+#
+# 实机故障指纹：管理地址 192.168.1.1 能 ping，但 80 / 22 / 23 / 53 全部拒绝——
+# 说明内核和网络起来了，而用户态服务一个都没起。rcS 是串行执行的：
+#   * S19 的 dropbear / dnsmasq 依赖 br-lan，此时桥还没建好，个别板型上会
+#     直接退出并耗尽 procd 的重启次数；
+#   * S2x 的同步硬件初始化（packet-steering / qos-v2 apply）一旦长时间不
+#     返回，后面的 S50uhttpd 就永远没有机会启动。
+# 这里做三件事，全部 fail-open，绝不阻断开机：
+#   1) 给同步步骤加 timeout，超时就跳过；
+#   2) 开机末尾兜底重启 dropbear / dnsmasq / uhttpd；
+#   3) S21/S36/S51/S91 用电源灯闪 1/2/3/4 次打点——不用串口也能判断卡在哪一段。
+echo "---- B5 开机链 fail-open 与阶段打点 ----"
+PS_SH="$(find target/linux -path '*/platform/packet-steering.sh' -print -quit 2>/dev/null || true)"
+if [ -n "${PS_SH:-}" ] && ! grep -q 'timeout 8 /usr/libexec/network/packet-steering.uc' "$PS_SH"; then
+  sed -i 's#^/usr/libexec/network/packet-steering.uc "\$@"$#timeout 8 /usr/libexec/network/packet-steering.uc "$@" || exit 0#' "$PS_SH"
+  echo "✅ $(printf '%s' "$PS_SH" | sed 's#^.*/target#target#'): packet-steering.uc 加 8s 超时（超时即跳过）"
+fi
+QOS_INIT="$(grep -rlF '"$APPLY_BIN" apply' package feeds 2>/dev/null | head -n1 || true)"
+if [ -n "${QOS_INIT:-}" ]; then
+  sed -i 's#"\$APPLY_BIN" apply#timeout 20 "\$APPLY_BIN" apply || logger -t rtl9617c-qos-v2 "apply timeout, skipped"#' "$QOS_INIT"
+  echo "✅ $(basename "$QOS_INIT"): qos-v2 apply 加 20s 超时（超时即跳过）"
+fi
+
+mkdir -p files/etc/init.d files/etc/rc.d
+cat > files/etc/init.d/boot-keep-services <<'KEEP'
+#!/bin/sh
+# 开机末尾兜底：S19 启动时 br-lan 尚未建立，dropbear/dnsmasq 可能直接退出；
+# 这里在 rcS 收尾阶段再拉一次，保证登录入口一定存在。
+/etc/init.d/dropbear restart >/dev/null 2>&1 || true
+/etc/init.d/dnsmasq  restart >/dev/null 2>&1 || true
+/etc/init.d/uhttpd   restart >/dev/null 2>&1 || true
+exit 0
+KEEP
+chmod 0755 files/etc/init.d/boot-keep-services
+ln -sfn ../init.d/boot-keep-services files/etc/rc.d/S97boot-keep-services
+
+boot_mark() {
+  cat > "files/etc/init.d/boot-mark-$1" <<MARK
+#!/bin/sh
+# 启动阶段打点：电源灯闪 $2 次
+echo "stage-$1 \$(date +%s)" >> /tmp/boot-mark.log
+LED=""
+for l in /sys/class/leds/*; do
+  case "\$l" in *PWR*|*pwr*|*power*|*Power*) LED="\$l" ;; esac
+done
+[ -n "\$LED" ] || exit 0
+echo none > "\$LED/trigger" 2>/dev/null
+n=$2
+while [ "\$n" -gt 0 ]; do
+  echo 1 > "\$LED/brightness" 2>/dev/null
+  sleep 0.3
+  echo 0 > "\$LED/brightness" 2>/dev/null
+  sleep 0.3
+  n=\$((n-1))
+done
+echo 1 > "\$LED/brightness" 2>/dev/null
+exit 0
+MARK
+  chmod 0755 "files/etc/init.d/boot-mark-$1"
+  ln -sfn "../init.d/boot-mark-$1" "files/etc/rc.d/S$3boot-mark-$1"
+}
+boot_mark 1 1 21
+boot_mark 2 2 36
+boot_mark 3 3 51
+boot_mark 4 4 91
+echo "✅ 已写入 files/etc/rc.d/S21|S36|S51|S91boot-mark-*（电源灯 1/2/3/4 次）与 S97boot-keep-services"
 
 echo "✅ 已写入 files/etc/sysctl.d/99-rtl-offload.conf"
 echo "✅ 已写入 files/etc/modprobe.d/30-rtl-offload.conf"
