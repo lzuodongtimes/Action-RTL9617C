@@ -1,0 +1,86 @@
+#!/bin/sh
+# 早期救援入口（只在 offload 版生效）
+#
+# 背景：刷完固件后 192.168.1.1 能 ping，但 80/22/23/53 全部拒绝。
+# 这说明网络起来了、但 sysinit 后面的 S* 没跑完，管理服务没起来。
+# 本文件在 preinit 阶段（sysinit 之前，overlay 已就绪）做三件事：
+#   1) 先把 br-lan 和 192.168.1.1 抬起来，不等 netifd；
+#   2) 起两个独立入口：8080 状态页（静态，每 3 秒刷新）和 2222 端口的 SSH；
+#   3) 把阻塞型的 qos-v2 apply 就地改成带超时，避免它把后面的 uhttpd 挡住。
+#
+# 普通 build 不带 /etc/uci-defaults/94-rtl-offload，本文件不注册任何钩子，
+# 对普通 build 完全无影响。
+
+[ -f /etc/uci-defaults/94-rtl-offload ] || return 0
+
+boot_rescue() {
+	mkdir -p /tmp/rescue
+	: > /tmp/boot-rescue.log
+	{
+		echo "== rescue begin =="
+		date
+	} >> /tmp/boot-rescue.log 2>&1
+
+	# 3) qos-v2 的 apply 是同步硬件写表，卡住就会让后面的 S50uhttpd 永远轮不到
+	if [ -f /etc/init.d/rtl9617c-qos-v2 ]; then
+		sed -i 's#^\([[:space:]]*\)"\$APPLY_BIN" apply#\1timeout 20 "\$APPLY_BIN" apply || logger -t rtl9617c-qos-v2 "apply timeout, skipped"#' \
+			/etc/init.d/rtl9617c-qos-v2 2>>/tmp/boot-rescue.log
+		grep -q 'timeout 20 "\$APPLY_BIN" apply' /etc/init.d/rtl9617c-qos-v2 \
+			&& echo "qos-v2 apply: timeout ok" >> /tmp/boot-rescue.log \
+			|| echo "qos-v2 apply: patch FAILED" >> /tmp/boot-rescue.log
+	fi
+
+	# 1) 等端口出现，然后自己把 br-lan 抬起来
+	n=0
+	while [ "$n" -lt 20 ] && [ ! -e /sys/class/net/lan1 ]; do
+		sleep 1
+		n=$((n + 1))
+	done
+	echo "wait_lan1=${n}s" >> /tmp/boot-rescue.log
+	ip link add br-lan type bridge 2>>/tmp/boot-rescue.log
+	for p in lan1 lan2 lan3 lan4; do
+		[ -e "/sys/class/net/$p" ] || continue
+		ip link set "$p" master br-lan 2>>/tmp/boot-rescue.log
+		ip link set "$p" up 2>>/tmp/boot-rescue.log
+	done
+	ip addr add 192.168.1.1/24 dev br-lan 2>>/tmp/boot-rescue.log
+	ip link set br-lan up 2>>/tmp/boot-rescue.log
+
+	# root 口令为空时补上，保证 2222 能登录（已有口令则不动）
+	if grep -q '^root::' /etc/shadow; then
+		sed -i '1s|^root:[^:]*:|root:$6$fTYTBLsPJuqaGOEH$siObQV4VdW3Ap9bsVU4yEo.tayt2MScgabuMjRwcRDZL9KhOftRzKCDyL/adj8dKj/OaccVhlY7UUVbJICRXC.:|' /etc/shadow 2>>/tmp/boot-rescue.log
+	fi
+
+	# 2) 每 3 秒把现场状态刷成一个静态页面，浏览器直接看，不需要登录
+	(
+		while true; do
+			{
+				echo '<meta charset="utf-8"><pre>'
+				date
+				cat /proc/uptime
+				echo "-- boot marks --"
+				cat /tmp/boot-mark.log 2>/dev/null
+				echo "-- rescue log --"
+				cat /tmp/boot-rescue.log 2>/dev/null
+				echo "-- ps --"
+				ps w 2>/dev/null
+				echo "-- addr --"
+				ip -br a 2>/dev/null
+				echo "-- listen --"
+				netstat -lntp 2>/dev/null
+				echo "-- logread --"
+				logread 2>/dev/null | tail -150
+				echo "-- dmesg --"
+				dmesg 2>/dev/null | tail -150
+				echo '</pre>'
+			} > /tmp/rescue/index.html 2>&1
+			sleep 3
+		done
+	) </dev/null >/dev/null 2>&1 &
+
+	/usr/sbin/uhttpd -p 0.0.0.0:8080 -h /tmp/rescue >/dev/null 2>&1
+	/usr/sbin/dropbear -p 2222 >/dev/null 2>&1
+	echo "== rescue end ==" >> /tmp/boot-rescue.log 2>&1
+}
+
+boot_hook_add preinit_main boot_rescue
