@@ -12,7 +12,7 @@
 #        4) 关掉 bridge-nf-call-*：不让 L2 帧被拉进 netfilter（桥接场景上传掉速的常见头号原因）
 #        5) L2 桥接 flow block 绑定：给透传桥 LAN 侧端口补一个 offload flowtable，
 #           否则 rtl_fe_install() 恒因 -EOPNOTSUPP 拒装，bridge_flows 永远为 0
-#        6) 开机链 fail-open：同步硬件初始化加超时
+#        6) 开机链 fail-open：同步硬件初始化加超时，且不让 qos-v2 拆掉 B4 的 flow block
 #
 # 不改上游任何脚本、不改 LAN 地址/主机名；用户已改过的 /etc/config 在保留配置升级时
 # 会被这里的 uci-defaults 重新校正一次（这是 offload 版的预期行为）。
@@ -24,7 +24,7 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 
 TARGET_DIR="target/linux/rtl9617c"
 
-echo "=========================================="
+ echo "=========================================="
 echo "RTL9617C offload：构建期闸门 + 运行期默认值"
 echo "=========================================="
 
@@ -205,6 +205,12 @@ if [ -f /etc/config/network ]; then
 	uci -q set network.@globals[0].steering_flows='65536'
 	uci -q commit network
 fi
+# 3) 保留配置升级时 /etc/init.d/rtl9617c-qos-v2 可能仍是旧版（无超时），
+#    在 S10boot 幂等补上，避免同步 apply 卡住 S25、挡住 S50uhttpd。
+QOS_INIT=/etc/init.d/rtl9617c-qos-v2
+if [ -f "$QOS_INIT" ] && ! grep -q 'timeout 20 "\$APPLY_BIN" apply' "$QOS_INIT"; then
+	sed -i 's#^\([[:space:]]*\)"\$APPLY_BIN" apply#\1timeout 20 "$APPLY_BIN" apply || logger -t rtl9617c-qos-v2 "apply timeout, skipped"#' "$QOS_INIT"
+fi
 exit 0
 UCI
 chmod +x files/etc/uci-defaults/94-rtl-offload
@@ -231,19 +237,88 @@ flowtable ft_l2wan {
 }
 NFT
 
-# B5. 开机链 fail-open
+# B5. 开机链修复：fw4 时序 + 消除 B4 flowtable 与 qos-v2 的冲突
 #
-# 实机故障指纹：管理地址 192.168.1.1 能 ping，但 80 / 22 / 23 / 53 全部拒绝——
-# 说明内核和网络起来了，而用户态服务一个都没起。rcS 是串行执行的：
-#   * S2x 的同步硬件初始化（packet-steering）一旦长时间不返回，
-#     后面的 S50uhttpd 就永远没有机会启动。
-# 这里只保留一件事，fail-open，绝不阻断开机：给同步步骤加 timeout，超时就跳过。
-echo "---- B5 packet-steering fail-open ----"
+# 实机故障指纹：192.168.1.1 的 ARP 正常，但 ping 回 port-unreachable、
+# 22/80 回 RST —— 这是 fw4 的 defaults input REJECT 生效、而 lan zone 的
+# input ACCEPT 未覆盖入站的典型指纹，说明系统跑到了防火墙，但 br-lan 没被
+# lan zone 接管。叠加原因有两层：
+#   1) 上游 S19firewall 早于 S20network，fw4 首次生成规则时 netifd 尚未上报
+#      br-lan，lan zone 设备列表为空；offload 版引入 B4 flowtable 与 preinit
+#      手工建桥后，ifup 热重载补规则的时序被打乱，入站就一直被 REJECT。
+#   2) B4 给 lan1 注册 flags offload 的 flowtable，内核据此挂上 CLSACT_INGRESS
+#      flow block；qos-v2 开机 apply_ports() 却对所有 NI 口执行
+#      `tc qdisc del dev <dev> clsact`，直接拆掉 flow block，触发 FE 驱动
+#      rtl_fe_block_release() -> rtl_fe_flush_locked() 在 rtnl 下刷新硬件表；
+#      H01 默认 br-lan = lan1..lan4，lan1 同时是管理口。qos-v2 的 apply 链
+#      全程无超时，任何一步不返回就会把 rcS 卡在 S25，挡住 S50uhttpd。
+#
+# 修复（精确定位、写后自检，未落地即红叉终止编译）：
+#   1) firewall 启动顺序 S19 -> S21（netifd 之后）；
+#   2) qos-v2-apply 只删自己的 pref 10 filter，不删 clsact qdisc，保住 B4 绑定；
+#   3) qos-v2 init.d 给 apply 套 timeout 20（此前全树 head -n1 误改 iptv-v2）；
+#   4) packet-steering.uc 保留 8s 超时（此前的补丁已打到正确文件）。
+echo "---- B5 开机链修复（fw4 时序 + qos-v2 冲突）----"
+
 PS_SH="$(find target/linux -path '*/platform/packet-steering.sh' -print -quit 2>/dev/null || true)"
 if [ -n "${PS_SH:-}" ] && ! grep -q 'timeout 8 /usr/libexec/network/packet-steering.uc' "$PS_SH"; then
   sed -i 's#^/usr/libexec/network/packet-steering.uc "\$@"$#timeout 8 /usr/libexec/network/packet-steering.uc "$@" || exit 0#' "$PS_SH"
+  grep -q 'timeout 8 /usr/libexec/network/packet-steering.uc' "$PS_SH" || {
+    echo "::error::packet-steering.uc 超时补丁未落地，终止编译"
+    exit 1
+  }
   echo "✅ $(printf '%s' "$PS_SH" | sed 's#^.*/target#target#'): packet-steering.uc 加 8s 超时（超时即跳过）"
 fi
+
+QOS_FEED="feeds/rtl9617c/luci-app-rtl9617c-qos-v2"
+QOS_INIT="$QOS_FEED/root/etc/init.d/rtl9617c-qos-v2"
+QOS_APPLY="$QOS_FEED/root/usr/libexec/rtl9617c-qos-v2-apply"
+
+if [ ! -f "$QOS_INIT" ] || [ ! -f "$QOS_APPLY" ]; then
+  echo "::error::找不到 qos-v2 源码（$QOS_INIT / $QOS_APPLY），无法保证开机链不被 B4 冲突阻塞"
+  exit 1
+fi
+
+if ! grep -q "tc', 'qdisc', 'del', 'dev', dev, 'clsact'" "$QOS_APPLY"; then
+  echo "::warning::qos-v2-apply 中未找到 clsact 删除语句，上游可能已修复，跳过该补丁"
+else
+  # 只去掉删除 clsact qdisc 的那一行，保留 qos-v2 自己的 pref 10 filter 清理
+  sed -i "/run_cmd(tc_with_bin(\['tc', 'qdisc', 'del', 'dev', dev, 'clsact'\]), true);/d" "$QOS_APPLY"
+  if grep -q "tc', 'qdisc', 'del', 'dev', dev, 'clsact'" "$QOS_APPLY" || \
+     ! grep -q "tc', 'filter', 'del', 'dev', dev, 'ingress', 'pref', '10'" "$QOS_APPLY"; then
+    echo "::error::qos-v2-apply 保留 flow block 的补丁未落地，终止编译"
+    exit 1
+  fi
+  echo "✅ rtl9617c-qos-v2-apply: 不再删除 clsact qdisc，保住 B4 的 CLSACT_INGRESS flow block"
+fi
+
+if ! grep -q 'timeout 20 "\$APPLY_BIN" apply' "$QOS_INIT"; then
+  sed -i 's#^\([[:space:]]*\)"\$APPLY_BIN" apply#\1timeout 20 "$APPLY_BIN" apply || logger -t rtl9617c-qos-v2 "apply timeout, skipped"#' "$QOS_INIT"
+fi
+if ! grep -q 'timeout 20 "\$APPLY_BIN" apply' "$QOS_INIT"; then
+  echo "::error::qos-v2 apply 超时补丁未落地到 $QOS_INIT，终止编译"
+  exit 1
+fi
+echo "✅ rtl9617c-qos-v2: 开机 apply 加 20s 超时（超时即跳过，不拦 S50uhttpd）"
+
+# 4) 启动顺序：fw4 必须在 netifd 之后首次加载
+#
+# 实机指纹（ARP 正常、ping 回 port-unreachable、22/80 回 RST）说明 fw4 的
+# defaults input REJECT 已生效，但 lan zone 的 input ACCEPT 没覆盖入站。
+# 上游默认 S19firewall 早于 S20network，fw4 首次生成规则时 netifd 尚未上报
+# br-lan，lan zone 的设备列表为空；offload 版叠加 B4 flowtable 与 preinit
+# 手工建桥后，ifup 热重载补规则的时序被打乱，入站就一直被 REJECT。
+# 把 fw4 挪到 S21（network 之后、qos-v2 之前），首次加载即拿到 br-lan，
+# lan zone 规则一次生成到位，不再依赖 ifup 热重载时序。
+mkdir -p files/etc/rc.d
+cat > files/etc/rc.d/S19firewall <<'NOOP'
+#!/bin/sh
+# 已由 S21firewall 在 netifd 之后接管（offload 版开机链顺序修复）
+exit 0
+NOOP
+chmod 0755 files/etc/rc.d/S19firewall
+ln -sfn ../init.d/firewall files/etc/rc.d/S21firewall
+echo "✅ 已把 firewall 启动顺序从 S19 调整到 S21（netifd 之后，确保 lan zone 放行规则生效）"
 
 echo "✅ 已写入 files/etc/sysctl.d/99-rtl-offload.conf"
 echo "✅ 已写入 files/etc/modprobe.d/30-rtl-offload.conf"
