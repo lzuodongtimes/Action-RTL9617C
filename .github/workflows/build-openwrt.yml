@@ -599,7 +599,7 @@ jobs:
         UPSTREAM_FULL="$(cd openwrt && git rev-parse HEAD)"
         UPSTREAM_SHORT="${UPSTREAM_FULL:0:8}"
         PK_FULL="$(cd packages-src && git rev-parse HEAD 2>/dev/null || echo '')"
-        TAG="${RELEASE_PREFIX}$(date +"%Y.%m.%d")-${UPSTREAM_SHORT}"
+        TAG="${RELEASE_PREFIX}$(date +"%Y.%m.%d")-${UPSTREAM_SHORT}-r${GITHUB_RUN_NUMBER}"
         echo "release_tag=$TAG" >> "$GITHUB_OUTPUT"
         {
           echo "RTL9617C OpenWrt ${SOC} / ${PROFILE}"
@@ -634,18 +634,34 @@ jobs:
           src-release/openwrt-src.tar.gz
           src-release/packages-src.tar.gz
 
+    - name: Verify release assets
+      if: steps.tag.outputs.status == 'success' && !cancelled()
+      env:
+        GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        TAG: ${{ steps.tag.outputs.release_tag }}
+      run: |
+        set -eu
+        ASSETS="$(gh api "repos/$REPO/releases/tags/$TAG" --jq '.assets[].name')"
+        echo "Release $TAG 资产："
+        echo "$ASSETS"
+        echo "$ASSETS" | grep -q '\.itb$' || { echo "::error::Release $TAG 缺少固件 .itb 资产"; exit 1; }
+        echo "$ASSETS" | grep -q 'openwrt-src.tar.gz' || { echo "::error::Release $TAG 缺少源码快照"; exit 1; }
+
     - name: Remove old Releases
-      if: env.UPLOAD_RELEASE == 'true' && !cancelled()
+      if: steps.tag.outputs.status == 'success' && env.UPLOAD_RELEASE == 'true' && !cancelled()
       env:
         GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         CUR_TAG: ${{ steps.tag.outputs.release_tag }}
+        # offload 版前缀以本系列前缀开头，必须显式排除，避免跨系列误删
+        EXCLUDE_PREFIX: rtl9617c-openwrt-offload-
       run: |
-        set -u
-        # 只清理本固件前缀的旧版本；源码已随每个固件 release 一起发布。
-        # 用 REST API 的 created_at（刚发布的条目也有值）排序，并显式排除当前版本，
-        # 避免 gh release list 的 createdAt 空值把最新版误删。
+        set -eu
+        [ -n "$CUR_TAG" ] || { echo "::error::CUR_TAG 为空，拒绝清理旧 Release"; exit 1; }
+        # 只清理本系列（严格互斥）的旧版本；源码已随每个固件 release 一起发布。
+        # 用 REST API 的 created_at 排序并显式排除当前版本，避免编译失败时误删全部旧包。
         gh api "repos/$REPO/releases?per_page=100" --jq \
-          "[.[] | select(.tag_name | startswith(\"$RELEASE_PREFIX\"))]
+          "[.[] | select(.tag_name | startswith(\"$RELEASE_PREFIX\")
+                         and (if (env.EXCLUDE_PREFIX // \"\") == \"\" then true else (startswith(env.EXCLUDE_PREFIX) | not) end))]
            | map(select(.tag_name != \"$CUR_TAG\"))
            | sort_by(.created_at) | reverse | .[3:][] | .tag_name" > /tmp/old-tags.txt
         while IFS= read -r tag; do

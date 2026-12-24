@@ -260,14 +260,20 @@ NFT
 #   4) packet-steering.uc 保留 8s 超时（此前的补丁已打到正确文件）。
 echo "---- B5 开机链修复（fw4 时序 + qos-v2 冲突）----"
 
-PS_SH="$(find target/linux -path '*/platform/packet-steering.sh' -print -quit 2>/dev/null || true)"
-if [ -n "${PS_SH:-}" ] && ! grep -q 'timeout 8 /usr/libexec/network/packet-steering.uc' "$PS_SH"; then
+# 必须精确定位 rtl9617c 自己的副本：全树 find 会先命中 bcm4908 的
+# Broadcom 版 packet-steering.sh（目录字母序更靠前，根本没有 packet-steering.uc
+# 调用），导致 sed 不匹配、写后自检误报并终止编译。
+PS_SH="$TARGET_DIR/base-files/usr/libexec/platform/packet-steering.sh"
+if [ -f "$PS_SH" ] && ! grep -q 'timeout 8 /usr/libexec/network/packet-steering.uc' "$PS_SH"; then
   sed -i 's#^/usr/libexec/network/packet-steering.uc "\$@"$#timeout 8 /usr/libexec/network/packet-steering.uc "$@" || exit 0#' "$PS_SH"
   grep -q 'timeout 8 /usr/libexec/network/packet-steering.uc' "$PS_SH" || {
     echo "::error::packet-steering.uc 超时补丁未落地，终止编译"
     exit 1
   }
-  echo "✅ $(printf '%s' "$PS_SH" | sed 's#^.*/target#target#'): packet-steering.uc 加 8s 超时（超时即跳过）"
+  echo "✅ $PS_SH: packet-steering.uc 加 8s 超时（超时即跳过）"
+elif [ ! -f "$PS_SH" ]; then
+  echo "::error::找不到 $PS_SH，上游 target 目录结构可能已变"
+  exit 1
 fi
 
 QOS_FEED="feeds/rtl9617c/luci-app-rtl9617c-qos-v2"
