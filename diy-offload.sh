@@ -226,39 +226,55 @@ chmod +x files/etc/uci-defaults/94-rtl-offload
 #       该 flowtable 不挂任何 rule，只用于让端口注册 flow block，不改变转发
 #       语义；fw4 每次重载会 flush 并重新 include 本片段，绑定自动恢复。
 #       换桥接成员口（例如改用 lan4 作 WAN）时同步改 devices 列表。
-mkdir -p files/etc/nftables.d
-cat > files/etc/nftables.d/95-rtl9617c-lan1-offload.nft <<'NFT'
+#
+# 关键修复（后台「拒绝连接」的真正根因）：
+#   早期版本把 ft_l2wan 写进 /etc/nftables.d/，被 fw4 include 到 `table inet fw4`
+#   内部。而 94-rtl-offload 打开 flow_offloading(_hw)=1 后，fw4 自己会在同一张
+#   `table inet fw4` 里建 `flowtable ft`，其 devices 由 resolve_offload_devices()
+#   展开 br-lan 的下级端口得到，默认配置下恰好就是 lan1..lan4。
+#   内核 nf_tables_api.c 的 nft_register_flowtable_net_hooks() 会遍历同一 table
+#   下所有 flowtable，并用 nft_hook_list_find() 按设备名查重，命中即返回 -EEXIST
+#   （与 hook/priority 无关）。因此只要 br-lan 起来、ft 包含 lan1，fw4 的
+#   `nft -f` 整份规则集就会事务性失败；而 `fw4 -q reload` 静默吞掉错误，设备
+#   永远停在开机时 lan zone 设备列表为空的那份规则上，入站全被 handle_reject
+#   拒绝（ping 回 port-unreachable、80/22 回 TCP RST）。
+#   解法：把 ft_l2wan 放到独立 table `inet rtl9617c_l2wan`，通过 fw4 的
+#   ruleset-post 自动包含目录在 `table inet fw4` 之外加载。内核只在同 table 内
+#   查重，跨 table 不冲突；FE 驱动 rtl_fe_setup_tc() 按 flow_block 分别绑定，
+#   桥接卸载能力与默认配置下的管理面同时保住。
+mkdir -p files/usr/share/nftables.d/ruleset-post
+cat > files/usr/share/nftables.d/ruleset-post/95-rtl9617c-l2wan.nft <<'NFT'
 # rtl9617c: 为透传桥 LAN 侧端口注册 CLSACT_INGRESS flow block，
 # 使 FE 桥接卸载（bridge_flows）能够落地。改桥接成员口时同步改这里。
-flowtable ft_l2wan {
-	hook ingress priority filter
-	devices = { "lan1" }
-	flags offload
+# 必须放在独立 table：与 `table inet fw4` 的 flowtable ft 同表同设备会触发
+# 内核 nft_hook_list_find() 的 -EEXIST，导致整份 fw4 规则集加载失败。
+table inet rtl9617c_l2wan
+flush table inet rtl9617c_l2wan
+table inet rtl9617c_l2wan {
+	flowtable ft_l2wan {
+		hook ingress priority filter;
+		devices = { "lan1" };
+		flags offload;
+	}
 }
 NFT
+[ -s files/usr/share/nftables.d/ruleset-post/95-rtl9617c-l2wan.nft ] || {
+  echo "::error::B4 L2 桥接 flow block 片段未写入，终止编译"
+  exit 1
+}
+rm -f files/etc/nftables.d/95-rtl9617c-lan1-offload.nft
 
-# B5. 开机链修复：fw4 时序 + 消除 B4 flowtable 与 qos-v2 的冲突
+# B5. 开机链加固：fw4 时序 + qos-v2 / packet-steering 同步调用 fail-open
 #
-# 实机故障指纹：192.168.1.1 的 ARP 正常，但 ping 回 port-unreachable、
-# 22/80 回 RST —— 这是 fw4 的 defaults input REJECT 生效、而 lan zone 的
-# input ACCEPT 未覆盖入站的典型指纹，说明系统跑到了防火墙，但 br-lan 没被
-# lan zone 接管。叠加原因有两层：
-#   1) 上游 S19firewall 早于 S20network，fw4 首次生成规则时 netifd 尚未上报
-#      br-lan，lan zone 设备列表为空；offload 版引入 B4 flowtable 与 preinit
-#      手工建桥后，ifup 热重载补规则的时序被打乱，入站就一直被 REJECT。
-#   2) B4 给 lan1 注册 flags offload 的 flowtable，内核据此挂上 CLSACT_INGRESS
-#      flow block；qos-v2 开机 apply_ports() 却对所有 NI 口执行
-#      `tc qdisc del dev <dev> clsact`，直接拆掉 flow block，触发 FE 驱动
-#      rtl_fe_block_release() -> rtl_fe_flush_locked() 在 rtnl 下刷新硬件表；
-#      H01 默认 br-lan = lan1..lan4，lan1 同时是管理口。qos-v2 的 apply 链
-#      全程无超时，任何一步不返回就会把 rcS 卡在 S25，挡住 S50uhttpd。
-#
-# 修复（精确定位、写后自检，未落地即红叉终止编译）：
+# 真正导致「后台拒绝连接」的是 B4 的 flowtable 与 fw4 自身 flowtable 同表同设备
+# 冲突（内核 nft_register_flowtable_net_hooks() 返回 -EEXIST，整份规则集加载
+# 失败），已在 B4 通过独立 table 修复。这里保留开机链加固，避免任何残留同步
+# 阻塞再次挡住 S50uhttpd，并让 fw4 首次加载尽量拿到已就绪的 br-lan：
 #   1) firewall 启动顺序 S19 -> S21（netifd 之后）；
 #   2) qos-v2-apply 只删自己的 pref 10 filter，不删 clsact qdisc，保住 B4 绑定；
 #   3) qos-v2 init.d 给 apply 套 timeout 20（此前全树 head -n1 误改 iptv-v2）；
 #   4) packet-steering.uc 保留 8s 超时（此前的补丁已打到正确文件）。
-echo "---- B5 开机链修复（fw4 时序 + qos-v2 冲突）----"
+echo "---- B5 开机链加固（fw4 时序 + 同步调用 fail-open）----"
 
 # 必须精确定位 rtl9617c 自己的副本：全树 find 会先命中 bcm4908 的
 # Broadcom 版 packet-steering.sh（目录字母序更靠前，根本没有 packet-steering.uc
@@ -329,7 +345,7 @@ echo "✅ 已把 firewall 启动顺序从 S19 调整到 S21（netifd 之后，�
 echo "✅ 已写入 files/etc/sysctl.d/99-rtl-offload.conf"
 echo "✅ 已写入 files/etc/modprobe.d/30-rtl-offload.conf"
 echo "✅ 已写入 files/etc/uci-defaults/94-rtl-offload（flow_offloading(_hw)=1 / fullcone / steering_flows=65536）"
-echo "✅ 已写入 files/etc/nftables.d/95-rtl9617c-lan1-offload.nft（L2 桥接 flow block 绑定）"
+echo "✅ 已写入 files/usr/share/nftables.d/ruleset-post/95-rtl9617c-l2wan.nft（独立 table，L2 桥接 flow block 绑定）"
 echo "=========================================="
 echo "diy-offload.sh 完成"
 echo "=========================================="
