@@ -598,7 +598,7 @@ jobs:
         UPSTREAM_SHA="$(cd openwrt && git rev-parse --short HEAD)"
         UPSTREAM_FULL="$(cd openwrt && git rev-parse HEAD)"
         UPSTREAM_SHORT="${UPSTREAM_FULL:0:8}"
-        PK_FULL="$(cd packages-src && git rev-parse HEAD 2>/dev/null || echo '')"
+        PK_FULL="$(cd /workdir/packages-src && git rev-parse HEAD 2>/dev/null || echo '')"
         TAG="${RELEASE_PREFIX}$(date +"%Y.%m.%d")-${UPSTREAM_SHORT}-r${GITHUB_RUN_NUMBER}"
         echo "release_tag=$TAG" >> "$GITHUB_OUTPUT"
         {
@@ -645,7 +645,7 @@ jobs:
         echo "Release $TAG 资产："
         echo "$ASSETS"
         echo "$ASSETS" | grep -q '\.itb$' || { echo "::error::Release $TAG 缺少固件 .itb 资产"; exit 1; }
-        echo "$ASSETS" | grep -q 'openwrt-src.tar.gz' || { echo "::error::Release $TAG 缺少源码快照"; exit 1; }
+        echo "$ASSETS" | grep -q 'immortalwrt-src.tar.gz' || { echo "::error::Release $TAG 缺少源码快照"; exit 1; }
 
     - name: Remove old Releases
       if: steps.tag.outputs.status == 'success' && env.UPLOAD_RELEASE == 'true' && !cancelled()
