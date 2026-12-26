@@ -14,3 +14,14 @@ kmod-nf-flow
 # 桥接场景不想让 L2 帧进 netfilter（会伤上传带宽）。这里不用 !kmod-br-netfilter
 # 硬闸门（防止被依赖偷偷拉回就红叉），而是在 diy-offload.sh 的 sysctl 里把
 # net.bridge.bridge-nf-call-* 全部置 0：模块在也生效，不在也无害。
+#
+# L2TP/PPTP VPN：rtl9617c_vpn 页面自检的内核模块、pppd 插件、守护进程与协议界面。
+# 与 configs/rtl9617c-offload.config 的 VPN 节对应；defconfig 后若被依赖求解
+# 剔除（包名写错/feed 缺包），这里直接红叉，避免再出一版提示“缺少模块”的固件。
+kmod-l2tp
+kmod-pppol2tp
+kmod-pptp
+xl2tpd
+ppp-mod-pppol2tp
+ppp-mod-pptp
+luci-proto-ppp
