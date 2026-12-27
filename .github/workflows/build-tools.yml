@@ -58,7 +58,7 @@ env:
   FACTORY_REF: ${{ inputs.factory_ref || 'main' }}
   MIGRATION_REF: ${{ inputs.migration_ref || 'main' }}
   UBOOT_REF: ${{ inputs.uboot_ref || 'main' }}
-  # 版本化 Release 前缀；FALLBACK_TAG 仅用于首次迁移时只读旧固定页。
+  # 版本化 Release 前缀（jq 内也使用同一字面量）；FALLBACK_TAG 仅首次迁移只读旧固定页。
   RELEASE_PREFIX: rtl9617c-tools-
   FALLBACK_TAG: tools-latest
   KEEP_RELEASES: '3'
@@ -102,10 +102,11 @@ jobs:
               | grep -oE '[0-9a-f]{40}' | head -n1 || true
           }
           # 最近一个版本化工具 Release；首次迁移、尚无版本页时只读回退固定 tools-latest。
+          # jq 用单引号包裹、前缀为固定字面量，避免 shell/jq 双层引号转义。
           pick_last_tag() {
             local t=""
             t=$(gh release list --repo "$GITHUB_REPOSITORY" --json tagName,createdAt \
-              --jq "[.[] | select(.tagName | startswith(\\\"$RELEASE_PREFIX\\\"))] | sort_by(.createdAt) | reverse | .[0].tagName // empty" 2>/dev/null || true)
+              --jq '[.[] | select(.tagName | startswith("rtl9617c-tools-"))] | sort_by(.createdAt) | reverse | .[0].tagName // empty' 2>/dev/null || true)
             if [ -z "$t" ] && gh release view "$FALLBACK_TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
               t="$FALLBACK_TAG"
             fi
@@ -246,7 +247,7 @@ jobs:
           mkdir -p snapshot
           # 最近一个版本化 Release；迁移期回退只读固定 tools-latest。
           LAST_TAG=$(gh release list --repo "$GITHUB_REPOSITORY" --json tagName,createdAt \
-            --jq "[.[] | select(.tagName | startswith(\\\"$RELEASE_PREFIX\\\"))] | sort_by(.createdAt) | reverse | .[0].tagName // empty" 2>/dev/null || true)
+            --jq '[.[] | select(.tagName | startswith("rtl9617c-tools-"))] | sort_by(.createdAt) | reverse | .[0].tagName // empty' 2>/dev/null || true)
           if [ -z "$LAST_TAG" ]; then
             LAST_TAG="$FALLBACK_TAG"
           fi
@@ -542,7 +543,7 @@ jobs:
             TAG="$MANUAL_TAG"
           else
             SHORT="${UBOOT_SHA:0:8}"
-            TAG="${RELEASE_PREFIX}$(date +%Y.%m.%d)-${SHORT}-r${GITHUB_RUN_NUMBER}"
+            TAG="rtl9617c-tools-$(date +%Y.%m.%d)-${SHORT}-r${GITHUB_RUN_NUMBER}"
           fi
           echo "TAG=$TAG" >> "$GITHUB_ENV"
           echo "release_tag=$TAG" >> "$GITHUB_OUTPUT"
@@ -668,10 +669,11 @@ jobs:
         run: |
           set -eu
           [ -n "$CUR_TAG" ] || { echo "::error::CUR_TAG 为空，拒绝清理旧 Release"; exit 1; }
-          gh api "repos/$GITHUB_REPOSITORY/releases?per_page=100" --jq \
-            "[.[] | select(.tag_name | startswith(\\\"$RELEASE_PREFIX\\\"))
-             | select(.tag_name != \"$CUR_TAG\")]
-             | sort_by(.created_at) | reverse | .[($KEEP_RELEASES|tonumber)-1:][] | .tag_name" \
+          gh api "repos/$GITHUB_REPOSITORY/releases?per_page=100" --jq '
+            [.[] | select(.tag_name | startswith("rtl9617c-tools-"))
+             | select(.tag_name != env.CUR_TAG)]
+            | sort_by(.created_at) | reverse
+            | .[(env.KEEP_RELEASES|tonumber)-1:][] | .tag_name'
             > /tmp/old-tool-tags.txt
           while IFS= read -r tag; do
             [ -z "$tag" ] && continue
