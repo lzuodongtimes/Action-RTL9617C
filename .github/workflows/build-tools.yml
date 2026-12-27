@@ -311,14 +311,20 @@ jobs:
       matrix:
         include:
           - target: x86_64-unknown-linux-gnu
+            toolchain: stable
             packages: ""
             linker: ""
             linker_env: ""
           - target: x86_64-unknown-linux-musl
+            toolchain: stable
             packages: musl-tools
             linker: musl-gcc
             linker_env: CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_LINKER
+          # Rust 1.101.0 编出的 x86_64-pc-windows-gnu 在 Windows 11 启动即 0xC0000005
+          # （std 启动阶段读 TLS 崩溃，--help/dump/build 全部无输出）；
+          # 固定到最后一个实测正常的 1.100.1（2026-11-25），待新版本修复后再评估升级。
           - target: x86_64-pc-windows-gnu
+            toolchain: 1.100.1
             packages: gcc-mingw-w64-x86-64
             linker: x86_64-w64-mingw32-gcc
             linker_env: CARGO_TARGET_X86_64_PC_WINDOWS_GNU_LINKER
@@ -329,8 +335,9 @@ jobs:
         with:
           repository: lyq1996/rtl9617c-factory
           ref: ${{ env.FACTORY_REF }}
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@master
         with:
+          toolchain: ${{ matrix.toolchain }}
           targets: ${{ matrix.target }}
       - uses: actions/cache@v4
         with:
@@ -338,7 +345,7 @@ jobs:
             ~/.cargo/registry
             ~/.cargo/git
             target/${{ matrix.target }}
-          key: cargo-factory-${{ matrix.target }}-${{ hashFiles('Cargo.lock') }}
+          key: cargo-factory-${{ matrix.target }}-${{ matrix.toolchain }}-${{ hashFiles('Cargo.lock') }}
           restore-keys: |
             cargo-factory-${{ matrix.target }}-
       - name: Install cross packages
