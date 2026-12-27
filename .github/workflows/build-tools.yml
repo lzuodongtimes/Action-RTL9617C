@@ -1,6 +1,8 @@
 # RTL9617C 刷机配套工具编译（上游：lyq1996 三个工具仓）
 # 每 6h 探测上游 HEAD：有变更才编译；未变跳过，上游不可达冻结。
-# 产物统一发布到本仓库专用 Release（默认 tag: tools-latest，重复发布覆盖上传）：
+# 产物按构建版本发布到独立 Release（tag: rtl9617c-tools-<日期>-<uboot短SHA>-r<运行号>），
+# 并自动清理同前缀旧版本、保留最近 3 个。迁移期若还没有版本化 Release，
+# 增量基准与源码回退只读复用最后一个固定 tools-latest；该旧页冻结保留、不再更新。
 #   release/factory/    rtl9617c-factory 主机工具（linux x64 gnu/musl、windows x64）
 #   release/migration/   rtl9617c-migration-tools（aarch64-musl，跑在光猫上，含内核模块）
 #   release/uboot/      各机型散文件 <board>.boot.bin / <board>.fip.bin（上游 manifest.json 为构建溯源记录，不发布）
@@ -24,9 +26,9 @@ on:
           - 'true'
           - 'false'
       release_tag:
-        description: '发布到的 Release tag（默认 tools-latest，重复构建覆盖）'
+        description: '手动指定 Release tag（留空则按 日期-SHA-运行号 自动生成版本）'
         required: false
-        default: 'tools-latest'
+        default: ''
       factory_ref:
         description: '上游 factory 分支 / 标签 / SHA'
         required: false
@@ -56,12 +58,15 @@ env:
   FACTORY_REF: ${{ inputs.factory_ref || 'main' }}
   MIGRATION_REF: ${{ inputs.migration_ref || 'main' }}
   UBOOT_REF: ${{ inputs.uboot_ref || 'main' }}
-  CHECK_TAG: tools-latest
+  # 版本化 Release 前缀；FALLBACK_TAG 仅用于首次迁移时只读旧固定页。
+  RELEASE_PREFIX: rtl9617c-tools-
+  FALLBACK_TAG: tools-latest
+  KEEP_RELEASES: '3'
   TZ: Asia/Shanghai
   FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: true
 
 jobs:
-  # 上游探测：ls-remote 三个仓 HEAD，与 tools-latest 正文记录的 SHA 比对。
+  # 上游探测：ls-remote 三个仓 HEAD，与最近版本 Release 正文记录的 SHA 比对。
   # 输出 should_build 0/1（下游 if 按 == '1' 判断，勿改成 true/false）。
   check:
     runs-on: ubuntu-24.04
@@ -77,7 +82,6 @@ jobs:
         id: check
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          TAG: tools-latest
         run: |
           set -u
           fetch_head() {
@@ -91,6 +95,32 @@ jobs:
             done
             return 1
           }
+          # 从 Release 正文稳健抽取 40 位 SHA（兼容 "- key: sha" 与 "key: sha"）。
+          extract_sha() {
+            printf '%s' "$2" \
+              | grep -oE "$1:[[:space:]]*[0-9a-f]{40}" \
+              | grep -oE '[0-9a-f]{40}' | head -n1 || true
+          }
+          # 最近一个版本化工具 Release；首次迁移、尚无版本页时只读回退固定 tools-latest。
+          pick_last_tag() {
+            local t=""
+            t=$(gh release list --repo "$GITHUB_REPOSITORY" --json tagName,createdAt \
+              --jq "[.[] | select(.tagName | startswith(\\\"$RELEASE_PREFIX\\\"))] | sort_by(.createdAt) | reverse | .[0].tagName // empty" 2>/dev/null || true)
+            if [ -z "$t" ] && gh release view "$FALLBACK_TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+              t="$FALLBACK_TAG"
+            fi
+            printf '%s' "$t"
+          }
+
+          LAST_TAG="$(pick_last_tag)"
+          LAST_BODY=""
+          if [ -n "$LAST_TAG" ]; then
+            LAST_BODY=$(gh release view "$LAST_TAG" --repo "$GITHUB_REPOSITORY" --json body --jq .body 2>/dev/null || true)
+          fi
+          F_OLD="$(extract_sha factory_sha "$LAST_BODY")"
+          M_OLD="$(extract_sha migration_sha "$LAST_BODY")"
+          U_OLD="$(extract_sha uboot_sha "$LAST_BODY")"
+
           SOURCE_MODE=upstream
           F_NEW=""; M_NEW=""; U_NEW=""
           if F_NEW=$(fetch_head "https://github.com/$FACTORY_REPO" main) \
@@ -98,14 +128,11 @@ jobs:
              && U_NEW=$(fetch_head "https://github.com/$UBOOT_REPO" main); then
             echo "上游可达：factory=$F_NEW migration=$M_NEW uboot=$U_NEW"
           else
-            echo "::warning::上游不可达，回退 $TAG 正文记录的 SHA"
+            echo "::warning::上游不可达，回退 $LAST_TAG 正文记录的 SHA"
             SOURCE_MODE=mirror
-            LAST=$(gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json body --jq .body 2>/dev/null || true)
-            F_NEW=$(printf '%s\n' "$LAST" | grep -m1 '^factory_sha:' | awk '{print $2}' || true)
-            M_NEW=$(printf '%s\n' "$LAST" | grep -m1 '^migration_sha:' | awk '{print $2}' || true)
-            U_NEW=$(printf '%s\n' "$LAST" | grep -m1 '^uboot_sha:' | awk '{print $2}' || true)
+            F_NEW="$F_OLD"; M_NEW="$M_OLD"; U_NEW="$U_OLD"
             if [ ${#F_NEW} -ne 40 ] || [ ${#M_NEW} -ne 40 ] || [ ${#U_NEW} -ne 40 ]; then
-              echo "上游不可达且 $TAG 没有可用 SHA，冻结本轮。"
+              echo "上游不可达且 $LAST_TAG 没有可用 SHA，冻结本轮。"
               {
                 echo "state=frozen"
                 echo "source_mode=none"
@@ -117,11 +144,7 @@ jobs:
               exit 0
             fi
           fi
-          # 上次基准 SHA（tools-latest 正文）
-          LAST_BODY=$(gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json body --jq .body 2>/dev/null || true)
-          F_OLD=$(printf '%s\n' "$LAST_BODY" | grep -m1 '^factory_sha:' | awk '{print $2}' || true)
-          M_OLD=$(printf '%s\n' "$LAST_BODY" | grep -m1 '^migration_sha:' | awk '{print $2}' || true)
-          U_OLD=$(printf '%s\n' "$LAST_BODY" | grep -m1 '^uboot_sha:' | awk '{print $2}' || true)
+
           EVENT="${{ github.event_name }}"
           SHOULD=0; WHY=""
           if [ "$EVENT" != "schedule" ]; then
@@ -141,7 +164,7 @@ jobs:
             echo "migration_sha=$M_NEW"
             echo "uboot_sha=$U_NEW"
           } >> "$GITHUB_OUTPUT"
-          echo "event=$EVENT | source_mode=$SOURCE_MODE"
+          echo "event=$EVENT | source_mode=$SOURCE_MODE | last_tag=${LAST_TAG:-无}"
           echo "factory  上次=${F_OLD:-无} 最新=${F_NEW:-不可达}"
           echo "migration 上次=${M_OLD:-无} 最新=${M_NEW:-不可达}"
           echo "uboot    上次=${U_OLD:-无} 最新=${U_NEW:-不可达}"
@@ -149,6 +172,7 @@ jobs:
           {
             echo "## 上游探测结果"
             echo ""
+            echo "- 基准 Release: ${LAST_TAG:-无}"
             echo "- 触发方式: $EVENT | 源码: $SOURCE_MODE"
             echo "- factory \`$FACTORY_REPO\`: 上次 \`${F_OLD:-无}\` → 最新 \`${F_NEW:-不可达}\`"
             echo "- migration \`$MIGRATION_REPO\`: 上次 \`${M_OLD:-无}\` → 最新 \`${M_NEW:-不可达}\`"
@@ -192,8 +216,8 @@ jobs:
           allb = sorted(os.path.basename(p)[:-5]
                         for p in glob.glob("uboot/tools/release/boards/*.json"))
           if want and want != "all":
-            want = [x.strip() for x in want.split(",") if x.strip()]
-            allb = [b for b in allb if b in want]
+              want = [x.strip() for x in want.split(",") if x.strip()]
+              allb = [b for b in allb if b in want]
           if not allb:
               raise SystemExit("no matching board definition")
           print(json.dumps(allb))
@@ -206,21 +230,26 @@ jobs:
 
   # 上游源码快照：三个仓各打一份 src.tar.gz（保留浅 .git 供版本信息），
   # 另附模块构建所需的内核源码 tarball（kernel.org，按 kernels.json 去重并校验 sha256）。
-  # 随 tools-latest 发布；上游删库后可从这份快照继续编译。
-  # mirror 模式（上游不可达）：直接复用上一版 tools-latest 里的源码包与内核包。
+  # 随版本 Release 发布；上游删库后可从最近一版继续编译。
+  # mirror 模式（上游不可达）：直接复用最近版本（迁移期回退 tools-latest）里的源码包与内核包。
   source-snapshot:
     needs: [check, matrix]
     if: ${{ needs.check.outputs.state == 'active' && needs.check.outputs.should_build == '1' }}
     runs-on: ubuntu-24.04
     env:
       GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-      TAG: tools-latest
       MODE: ${{ needs.check.outputs.source_mode }}
     steps:
       - name: 打包上游源码快照（含内核源码）
         run: |
           set -eu
           mkdir -p snapshot
+          # 最近一个版本化 Release；迁移期回退只读固定 tools-latest。
+          LAST_TAG=$(gh release list --repo "$GITHUB_REPOSITORY" --json tagName,createdAt \
+            --jq "[.[] | select(.tagName | startswith(\\\"$RELEASE_PREFIX\\\"))] | sort_by(.createdAt) | reverse | .[0].tagName // empty" 2>/dev/null || true)
+          if [ -z "$LAST_TAG" ]; then
+            LAST_TAG="$FALLBACK_TAG"
+          fi
           clone_snapshot() {
             local url="$1" ref="$2" dst="$3"
             rm -rf "$dst"
@@ -255,8 +284,8 @@ jobs:
             tar -czf snapshot/uboot-src.tar.gz     -C /tmp uboot
             snapshot_kernels /tmp/migration/.github/workflows/kernels.json
           else
-            echo "mirror 模式：复用 $TAG 上一版源码包与内核包"
-            gh release download "$TAG" --repo "$GITHUB_REPOSITORY" \
+            echo "mirror 模式：复用 $LAST_TAG 上一版源码包与内核包"
+            gh release download "$LAST_TAG" --repo "$GITHUB_REPOSITORY" \
               --pattern "factory-src.tar.gz" --pattern "migration-src.tar.gz" \
               --pattern "uboot-src.tar.gz" --pattern "kernel-*.tar.xz" \
               --pattern "kernel-manifest.json" --dir snapshot --clobber
@@ -489,7 +518,7 @@ jobs:
           path: dist/${{ matrix.board }}/**
           if-no-files-found: error
 
-  # 汇总所有产物，生成 manifest 与 sha256sums，发布到 tools-latest。
+  # 汇总所有产物，生成 manifest 与 sha256sums，发布到版本化 Release。
   release:
     needs: [check, matrix, source-snapshot, factory, migration-tool, uboot]
     if: >-
@@ -497,13 +526,27 @@ jobs:
       needs.check.outputs.should_build == '1' &&
       (inputs.publish == 'true' || github.event_name == 'schedule') }}
     runs-on: ubuntu-24.04
-    env:
-      TAG: ${{ inputs.release_tag || 'tools-latest' }}
     steps:
       - uses: actions/download-artifact@v4
         with:
           path: dist
           merge-multiple: false
+      - name: Generate release tag
+        id: gen_tag
+        env:
+          MANUAL_TAG: ${{ inputs.release_tag }}
+          UBOOT_SHA: ${{ needs.check.outputs.uboot_sha }}
+        run: |
+          set -eu
+          if [ -n "$MANUAL_TAG" ]; then
+            TAG="$MANUAL_TAG"
+          else
+            SHORT="${UBOOT_SHA:0:8}"
+            TAG="${RELEASE_PREFIX}$(date +%Y.%m.%d)-${SHORT}-r${GITHUB_RUN_NUMBER}"
+          fi
+          echo "TAG=$TAG" >> "$GITHUB_ENV"
+          echo "release_tag=$TAG" >> "$GITHUB_OUTPUT"
+          echo "发布版本: $TAG"
       - name: Assemble release bundle
         run: |
           set -eu
@@ -528,6 +571,7 @@ jobs:
           MIGRATION_SHA: ${{ needs.check.outputs.migration_sha }}
           UBOOT_SHA: ${{ needs.check.outputs.uboot_sha }}
           BOARDS: ${{ needs.matrix.outputs.boards }}
+          RELEASE_TAG: ${{ env.TAG }}
           GITHUB_REPOSITORY_FACTORY: lyq1996/rtl9617c-factory
           GITHUB_REPOSITORY_MIGRATION: lyq1996/rtl9617c-migration-tools
           GITHUB_REPOSITORY_UBOOT: lyq1996/rtl9617c-uboot
@@ -541,6 +585,7 @@ jobs:
               with open(km) as f:
                   kernel = json.load(f)
           manifest = {
+              "tag": os.environ.get("RELEASE_TAG", ""),
               "built_at": time.strftime("%Y-%m-%dT%H:%M:%S%z"),
               "upstream": {
                   "factory":   {"repo": os.environ["GITHUB_REPOSITORY_FACTORY"],   "sha": os.environ["FACTORY_SHA"]},
@@ -576,9 +621,12 @@ jobs:
           {
             echo "# 刷机配套工具 $TAG"
             echo ""
-            echo "- factory_sha: $FACTORY_SHA"
-            echo "- migration_sha: $MIGRATION_SHA"
-            echo "- uboot_sha: $UBOOT_SHA"
+            echo "- 构建时间: $(date '+%Y-%m-%d %H:%M:%S %Z')"
+            echo "- 机型与内核清单见 manifest.json，校验见 sha256sums.txt"
+            echo ""
+            echo "factory_sha: $FACTORY_SHA"
+            echo "migration_sha: $MIGRATION_SHA"
+            echo "uboot_sha: $UBOOT_SHA"
           } > release-notes.md
       - name: Publish release
         env:
@@ -590,7 +638,7 @@ jobs:
           ASSETS+=(release/manifest.json release/sha256sums.txt)
           mapfile -t NEW_NAMES < <(printf '%s\n' "${ASSETS[@]}" | xargs -n1 basename | sort -u)
           if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
-            # 清理上一版遗留、本次不再发布的资产（例如旧的 tar.gz/zip 归档）
+            # 同一版本重跑：清理上一版遗留、本次不再发布的资产（例如旧归档格式）。
             gh release view "$TAG" --repo "$GITHUB_REPOSITORY" \
               --json assets --jq '.assets[] | "\(.id)\t\(.name)"' | while IFS=$'\t' read -r aid an; do
               if ! [[ " ${NEW_NAMES[*]} " == *" $an "* ]]; then
@@ -611,3 +659,23 @@ jobs:
               --notes-file release-notes.md "${ASSETS[@]}"
           fi
           echo "发布完成: https://github.com/$GITHUB_REPOSITORY/releases/tag/$TAG"
+      - name: Remove old tool releases
+        # 仅自动版本（未手动指定 tag）时清理；严格限定前缀，保留当前 + 最近 2 个旧版（共 3 个）。
+        if: ${{ success() && (inputs.release_tag || '') == '' }}
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          CUR_TAG: ${{ env.TAG }}
+        run: |
+          set -eu
+          [ -n "$CUR_TAG" ] || { echo "::error::CUR_TAG 为空，拒绝清理旧 Release"; exit 1; }
+          gh api "repos/$GITHUB_REPOSITORY/releases?per_page=100" --jq \
+            "[.[] | select(.tag_name | startswith(\\\"$RELEASE_PREFIX\\\"))
+             | select(.tag_name != \"$CUR_TAG\")]
+             | sort_by(.created_at) | reverse | .[($KEEP_RELEASES|tonumber)-1:][] | .tag_name" \
+            > /tmp/old-tool-tags.txt
+          while IFS= read -r tag; do
+            [ -z "$tag" ] && continue
+            echo "删除旧工具 release: $tag"
+            gh release delete --repo "$GITHUB_REPOSITORY" "$tag" --yes --cleanup-tag \
+              || echo "::warning::$tag 删除失败，跳过"
+          done < /tmp/old-tool-tags.txt
