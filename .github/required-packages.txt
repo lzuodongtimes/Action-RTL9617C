@@ -23,6 +23,7 @@ coreutils-timeout
 kmod-nf-flow
 kmod-nft-offload
 kmod-nft-tproxy
+kmod-nft-socket
 kmod-wireguard
 kmod-tcp-bbr
 # 网络唤醒（WOL）：界面、简体中文、etherwake 后端（详见 config 第 7 节）
