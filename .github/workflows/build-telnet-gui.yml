@@ -195,7 +195,7 @@ jobs:
         run: |
           set -eu
           gh api "repos/$GITHUB_REPOSITORY/releases?per_page=100" --jq \
-            "[.[] | select((.tag_name | startswith(\"$RELEASE_PREFIX\")) and .tag_name != \"telnet-gui-latest\" and .tag_name != \"$CUR_TAG\") | sort_by(.created_at) | reverse | .[3:][] | .tag_name]" > /tmp/old-tags.txt
+            "[.[] | select((.tag_name | startswith(\"$RELEASE_PREFIX\")) and .tag_name != \"telnet-gui-latest\" and .tag_name != \"$CUR_TAG\")] | sort_by(.created_at) | reverse | .[3:][] | .tag_name" > /tmp/old-tags.txt
           while IFS= read -r tag; do
             [ -z "$tag" ] && continue
             echo "删除旧 GUI release: $tag"
