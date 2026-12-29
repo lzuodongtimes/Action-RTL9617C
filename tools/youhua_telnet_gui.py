@@ -2,7 +2,7 @@
 # -*- coding: utf-8 -*-
 """
 友华光猫 Telnet 运维助手  ——  图形界面版
-支持 PT1570-R10（联通固件）/ PT1500-H01（电信固件），均为 RTL9617C 平台。
+支持 PT1570-R10（联通固件）/ PT1500-H01、PT1570-H10-CT（电信固件），均为 RTL9617C 平台。
 
 功能：
   · 开启临时 Telnet（重启后失效）
@@ -12,7 +12,7 @@
 
 说明：所有网络操作在后台线程执行，日志经队列回传主线程，界面不卡顿。
 """
-import os, sys, time, re, socket, queue, threading, urllib.request, urllib.parse
+import os, sys, time, re, socket, queue, threading, subprocess, urllib.request, urllib.parse
 import http.cookiejar, base64
 import tkinter as tk
 from tkinter import ttk, messagebox
@@ -38,6 +38,21 @@ MODELS = {
             'http://{h}/cgi-bin/abcdidfope94e0934jiewru8ew414.cgi',
         ],
         'telnet_user': 'admin', 'telnet_pass': 'TeleCom_1234', 'su_pass': 'TeleCom_a6c3b2',
+        'mac_su': True,
+        'persist': 'autostart',
+        'autostart_dir': '/opt/upt/apps',
+        'autostart_file': '/opt/upt/apps/yhdiag',
+        'cgi': 'http://{h}:8080/cgi-bin/abcdidfope94e0934jiewru8ew414.cgi',
+    },
+    'h10ct': {
+        'name': 'PT1570-H10-CT', 'carrier': '中国电信', 'platform': 'RTL9617C · 2.5G',
+        'host': '192.168.1.1',
+        'cgi_paths': [
+            'http://{h}:8080/cgi-bin/abcdidfope94e0934jiewru8ew414.cgi',
+            'http://{h}/cgi-bin/abcdidfope94e0934jiewru8ew414.cgi',
+        ],
+        'telnet_user': 'admin', 'telnet_pass': 'TeleCom_1234', 'su_pass': '',
+        'mac_su': True,
         'persist': 'autostart',
         'autostart_dir': '/opt/upt/apps',
         'autostart_file': '/opt/upt/apps/yhdiag',
@@ -69,6 +84,74 @@ def set_host(v):
     v = v.split('/')[0].strip() or '192.168.1.1'
     HOST = v
     return HOST
+
+
+MAC_RE = r'(?:[0-9a-fA-F]{2}[-:]){5}[0-9a-fA-F]{2}'
+
+
+def normalize_mac(value):
+    """从完整 MAC 文本中提取并统一为小写冒号格式；无法识别时返回空串。"""
+    m = re.search(MAC_RE, value or '')
+    if not m:
+        return ''
+    mac = m.group(0).replace('-', ':').lower()
+    if mac in ('00:00:00:00:00:00', 'ff:ff:ff:ff:ff:ff'):
+        return ''
+    return mac
+
+
+def mac_suffix(value):
+    """返回 MAC 后六位小写；支持完整 MAC 或直接输入六位后缀。"""
+    if not value:
+        return ''
+    full = normalize_mac(value)
+    digits = re.sub(r'[^0-9a-fA-F]', '', full or value)
+    if len(digits) == 12:
+        return digits[-6:].lower()
+    if len(digits) == 6 and re.fullmatch(r'[0-9a-fA-F]{6}', digits):
+        return digits.lower()
+    return ''
+
+
+def telecom_su_password(mac_value, fallback=''):
+    suffix = mac_suffix(mac_value)
+    return ('TeleCom_' + suffix) if suffix else fallback
+
+
+def h01_su_password(mac_value):
+    return telecom_su_password(mac_value, MODELS['h01']['su_pass'])
+
+
+def arp_mac(host, timeout=3):
+    """从本机 ARP/neigh 表读取直连光猫 MAC；读不到时返回空串。"""
+    if not host:
+        return ''
+    # 主机名不适合直接传给 arp -a；只处理 IPv4，避免命令行解析差异。
+    try:
+        socket.inet_aton(host)
+    except OSError:
+        return ''
+
+    # 先触发一次直连通信，让 Windows 生成/刷新 ARP 表项。
+    try:
+        s = socket.create_connection((host, 80), timeout=0.8)
+        s.close()
+    except Exception:
+        pass
+
+    try:
+        if os.name == 'nt':
+            creationflags = getattr(subprocess, 'CREATE_NO_WINDOW', 0)
+            p = subprocess.run(['arp', '-a', host], capture_output=True, text=True,
+                               timeout=timeout, creationflags=creationflags)
+            m = re.search(re.escape(host) + r'\s+(' + MAC_RE + r')', p.stdout or '', re.I)
+        else:
+            p = subprocess.run(['ip', 'neigh', 'show', host], capture_output=True,
+                               text=True, timeout=timeout)
+            m = re.search(r'lladdr\s+(' + MAC_RE + r')', p.stdout or '', re.I)
+        return normalize_mac(m.group(1)) if m else ''
+    except Exception:
+        return ''
 
 
 # ============================ 网络工具 ============================
@@ -139,15 +222,36 @@ class Telnet:
         except Exception: pass
 
 
+def resolve_su_password(cfg, log):
+    if cfg.get('mac_su'):
+        mac_value = cfg.get('mac') or arp_mac(cfg['host'])
+        suffix = mac_suffix(mac_value)
+        if suffix:
+            password = 'TeleCom_' + suffix
+            log('使用 MAC 后六位小写生成提权密码：%s（MAC：%s）。'
+                % (password, normalize_mac(mac_value) or suffix), 'ok')
+            return password
+        if cfg.get('su_pass'):
+            log('[警告] 未能自动获取有效 MAC，暂用该机型内置兜底密码；若提权失败，请在界面手动填写光猫 MAC。', 'warn')
+            return cfg['su_pass']
+        log('[错误] 未能获取有效 MAC，且该机型没有通用兜底密码；请手动输入完整 MAC 或后六位。', 'err')
+        return ''
+    return cfg['su_pass']
+
+
 def get_root(cfg, log):
     if not port_open(cfg['host']):
         log('[错误] Telnet 端口未开放，请先执行「开启临时 Telnet」。', 'err'); return None
     log('正在建立 Telnet 会话…')
     t = Telnet(cfg['host'], cfg['telnet_user'], cfg['telnet_pass'])
     t.login()
+    su_pass = resolve_su_password(cfg, log)
+    if not su_pass:
+        t.close()
+        return None
     log('正在提权至管理员…')
-    if not t.root(cfg['su_pass']):
-        log('[错误] 提权失败：提权密码有误，或触发了连续错误锁定（请等待 60 秒后重试）。', 'err')
+    if not t.root(su_pass):
+        log('[错误] 提权失败：请确认 MAC 后六位密码，或等待连续错误锁定解除（约 60 秒）。', 'err')
         t.close(); return None
     log('[成功] 已获取管理员权限。', 'ok')
     return t
@@ -317,7 +421,7 @@ def act_restore(cfg, log, model):
 def act_status(cfg, log, model):
     log('【状态检测】机型：%s · 地址：%s' % (cfg['name'], cfg['host']))
     log('端口 23：%s' % ('开放（Telnet 已开启）' if port_open(cfg['host']) else '未开放'))
-    if model == 'h01':
+    if model != 'r10':
         log('入口 8080：%s' % ('可用' if port_open(cfg['host'], 8080) else '不可用'))
 
 
@@ -328,6 +432,8 @@ class App:
         self.model = 'r10'
         self.q = queue.Queue()
         self.busy = False
+        self.mac_var = tk.StringVar(value='')
+        self.su_var = tk.StringVar(value=MODELS['r10']['su_pass'])
         root.title('友华光猫 Telnet 运维助手')
         # 初始尺寸按屏幕可用高度收，剩下的靠右侧滚动条看（高分屏缩放时不再被裁掉）
         sw, sh = root.winfo_screenwidth(), root.winfo_screenheight()
@@ -430,7 +536,7 @@ class App:
         dev.pack(fill='x', pady=(0, 8))
         self.model_var = tk.StringVar(value='r10')
         self.rb = {}
-        for i, key in enumerate(('r10', 'h01')):
+        for i, key in enumerate(('r10', 'h01', 'h10ct')):
             m = MODELS[key]
             rb = ttk.Radiobutton(dev, text='%s  ·  %s' % (m['name'], m['carrier']),
                                  variable=self.model_var, value=key, command=self._on_model)
@@ -438,7 +544,7 @@ class App:
             self.rb[key] = rb
         # 光猫 IP：可手动改，改完直接点下面的操作就用新地址
         iprow = ttk.Frame(dev)
-        iprow.grid(row=1, column=0, columnspan=2, sticky='w', pady=(8, 0))
+        iprow.grid(row=1, column=0, columnspan=3, sticky='w', pady=(8, 0))
         ttk.Label(iprow, text='光猫 IP').pack(side='left', padx=(0, 8))
         self.ip_var = tk.StringVar(value=HOST)
         self.ip_entry = ttk.Entry(iprow, textvariable=self.ip_var, width=18)
@@ -446,7 +552,7 @@ class App:
         ttk.Button(iprow, text='确认光猫IP', command=self._redetect).pack(side='left', padx=(8, 0))
 
         self.dev_info = ttk.Label(dev, text='', foreground='#656D76')
-        self.dev_info.grid(row=2, column=0, columnspan=2, sticky='w', pady=(6, 0))
+        self.dev_info.grid(row=2, column=0, columnspan=3, sticky='w', pady=(6, 0))
 
         # 运维操作
         ops = ttk.LabelFrame(root, text='运维操作', padding=10)
@@ -460,7 +566,8 @@ class App:
                                       command=lambda: self._run('固化服务', act_persist, False))
         self.btn_restore = ttk.Button(btns, text='③ 恢复出厂设置（仅撤销 Telnet 改动）',
                                       command=lambda: self._run('恢复出厂', act_restore, True))
-        for i, b in enumerate((self.btn_open, self.btn_persist, self.btn_restore)):
+        self.act_buttons = (self.btn_open, self.btn_persist, self.btn_restore)
+        for i, b in enumerate(self.act_buttons):
             b.grid(row=0, column=i, sticky='w', padx=(0 if i == 0 else 8, 0), pady=3)
         ttk.Label(ops, text='选择操作后将在设备端执行，请保持网络连通；'
                             '⚠ 请勿在设备上执行 killall telnetd，操作完成后建议重启光猫。',
@@ -472,6 +579,8 @@ class App:
         self.cred_body = ttk.Frame(cred)
         self.cred_body.pack(fill='x')
         self.cred_body.columnconfigure(1, weight=1)
+        self.su_hint = ttk.Label(cred, text='', foreground='#B45309', wraplength=900, justify='left')
+        self.su_hint.pack(fill='x', pady=(6, 0))
 
         # 操作日志
         logc = ttk.LabelFrame(root, text='操作日志', padding=6)
@@ -490,7 +599,7 @@ class App:
         self.logbox.configure(state='disabled')
 
         # 状态栏（页面最下方，滚到底可见）
-        self.status = ttk.Label(root, text='就绪  ·  PT1570-R10 / PT1500-H01  ·  RTL9617C',
+        self.status = ttk.Label(root, text='就绪  ·  PT1570-R10 / PT1500-H01 / PT1570-H10-CT  ·  RTL9617C',
                                 foreground='#5F6368')
         self.status.pack(anchor='w', pady=(6, 0))
 
@@ -547,49 +656,95 @@ class App:
         self.canvas.yview_scroll(step * 3, 'units')
         return 'break'
 
+    def _cred_label(self, row, text):
+        ttk.Label(self.cred_body, text=text, width=13).grid(
+            row=row, column=0, sticky='w', padx=(0, 8), pady=3)
+
+    def _cred_readonly(self, row, value, copy_getter=None, height=1):
+        # 调用方先用 _cred_label 放左侧名称；此方法只负责值和复制按钮。
+        if height > 1:
+            box = tk.Text(self.cred_body, height=height, font=(FONT, 9), relief='flat', bd=0,
+                          bg='#F6F8FA', fg=C_TEXT, wrap='word', padx=6, pady=4,
+                          highlightthickness=1, highlightbackground='#D0D7DE',
+                          selectbackground=C_ACCENT, selectforeground='white')
+            box.insert('1.0', value)
+            box.configure(state='disabled')
+            box.grid(row=row, column=1, sticky='ew', pady=3)
+        else:
+            e = ttk.Entry(self.cred_body)
+            e.insert(0, value)      # 必须先 insert 再切 readonly，否则内容为空
+            e.configure(state='readonly')
+            e.grid(row=row, column=1, sticky='ew', pady=3)
+        getter = copy_getter or (lambda: value)
+        ttk.Button(self.cred_body, text='⧉ 复制', width=8,
+                   command=lambda: self._copy(getter())).grid(
+            row=row, column=2, sticky='w', padx=(8, 0), pady=3)
+
     def _refresh_cred(self):
         for w in self.cred_body.winfo_children():
             w.destroy()
         m = MODELS[self.model]
         h = self._host()
         self.dev_info.configure(text='%s  ·  %s  ·  管理地址 %s' % (m['carrier'], m['platform'], h))
+
+        row = 0
         if self.model == 'r10':
-            rows = [
-                ('Web 用户名', 'CUAdmin', False),
-                ('Web 密码', 'CUAdmin', False),
-                ('Telnet 用户名', 'yhtcAdmin', False),
-                ('Telnet 密码', 'Cuc@YHfw', False),
-                ('su提权密码', 'CUAdmin', False),
-            ]
+            self.su_var.set(MODELS['r10']['su_pass'])
+            self.su_hint.configure(text='')
+            for label, val in [
+                ('Web 用户名', 'CUAdmin'),
+                ('Web 密码', 'CUAdmin'),
+                ('Telnet 用户名', 'yhtcAdmin'),
+                ('Telnet 密码', 'Cuc@YHfw'),
+                ('su提权密码', 'CUAdmin'),
+            ]:
+                self._cred_label(row, label)
+                self._cred_readonly(row, val)
+                row += 1
         else:
-            rows = [
-                ('Telnet 用户名', 'admin', False),
-                ('Telnet 密码', 'TeleCom_1234', False),
-                ('su提权密码', 'TeleCom_a6c3b2', False),
-                ('隐藏 CGI 入口',
-                 '主 %s\n备 %s' % (m['cgi_paths'][0].format(h=h),
-                                   m['cgi_paths'][1].format(h=h)), True),
-            ]
-        for i, (label, val, multi) in enumerate(rows):
-            ttk.Label(self.cred_body, text=label, width=13).grid(
-                row=i, column=0, sticky='w', padx=(0, 8), pady=3)
-            if multi:
-                # 长地址用可换行文本框，完整可见且仍可框选 + Ctrl+C
-                box = tk.Text(self.cred_body, height=2, font=(FONT, 9), relief='flat', bd=0,
-                              bg='#F6F8FA', fg=C_TEXT, wrap='word', padx=6, pady=4,
-                              highlightthickness=1, highlightbackground='#D0D7DE',
-                              selectbackground=C_ACCENT, selectforeground='white')
-                box.insert('1.0', val)
-                box.configure(state='disabled')
-                box.grid(row=i, column=1, sticky='ew', pady=3)
-            else:
-                e = ttk.Entry(self.cred_body)
-                e.insert(0, val)          # 必须先 insert 再切 readonly，否则内容为空
-                e.configure(state='readonly')
-                e.grid(row=i, column=1, sticky='ew', pady=3)
-            cp = ttk.Button(self.cred_body, text='⧉ 复制', width=8,
-                            command=lambda v=val: self._copy(v))
-            cp.grid(row=i, column=2, sticky='w', padx=(8, 0), pady=3)
+            su_password = telecom_su_password(self.mac_var.get(), m.get('su_pass', ''))
+            self.su_var.set(su_password or '输入/获取 MAC 后生成')
+            self.su_hint.configure(
+                text='%s 电信版 su 密码规则：TeleCom_ + 光猫 MAC 后六位小写。'
+                     '示例：FC:34:E2:FF:3C:08 → TeleCom_ff3c08。'
+                     '可点“获取MAC”自动读取，也可手动输入完整 MAC 或六位后缀。'
+                % m['name']
+            )
+
+            self._cred_label(row, 'Telnet 用户名')
+            self._cred_readonly(row, 'admin')
+            row += 1
+
+            self._cred_label(row, 'Telnet 密码')
+            self._cred_readonly(row, 'TeleCom_1234')
+            row += 1
+
+            self._cred_label(row, '光猫 MAC')
+            mac_entry = ttk.Entry(self.cred_body, textvariable=self.mac_var)
+            mac_entry.grid(row=row, column=1, sticky='ew', pady=3)
+            mac_entry.bind('<KeyRelease>', self._on_mac_edited)
+            ttk.Button(self.cred_body, text='⧉ 复制', width=8,
+                       command=lambda: self._copy(self.mac_var.get())).grid(
+                row=row, column=2, sticky='w', padx=(8, 0), pady=3)
+            ttk.Button(self.cred_body, text='获取MAC', width=9,
+                       command=self._detect_mac_click).grid(
+                row=row, column=3, sticky='w', padx=(8, 0), pady=3)
+            row += 1
+
+            self._cred_label(row, 'su提权密码')
+            su_entry = ttk.Entry(self.cred_body, textvariable=self.su_var)
+            su_entry.configure(state='readonly')
+            su_entry.grid(row=row, column=1, sticky='ew', pady=3)
+            ttk.Button(self.cred_body, text='⧉ 复制', width=8,
+                       command=lambda: self._copy(self.su_var.get())).grid(
+                row=row, column=2, sticky='w', padx=(8, 0), pady=3)
+            row += 1
+
+            cgi_text = '主 %s\n备 %s' % (
+                m['cgi_paths'][0].format(h=h), m['cgi_paths'][1].format(h=h))
+            self._cred_label(row, '隐藏 CGI 入口')
+            self._cred_readonly(row, cgi_text, height=2)
+            row += 1
 
     def _set_buttons(self, on):
         state = 'normal' if on else 'disabled'
@@ -608,6 +763,33 @@ class App:
         v = re.sub(r'^[a-zA-Z][a-zA-Z0-9+.-]*://', '', (self.ip_var.get() or '').strip())
         return v.split('/')[0].strip() or '192.168.1.1'
 
+    def _on_mac_edited(self, _=None):
+        if self.model != 'r10':
+            fallback = MODELS[self.model].get('su_pass', '')
+            self.su_var.set(telecom_su_password(self.mac_var.get(), fallback) or '输入/获取 MAC 后生成')
+
+    def _apply_mac(self, mac):
+        if not mac:
+            return
+        self.mac_var.set(mac)
+        if self.model != 'r10':
+            fallback = MODELS[self.model].get('su_pass', '')
+            self.su_var.set(telecom_su_password(mac, fallback) or '输入/获取 MAC 后生成')
+
+    def _detect_mac_click(self):
+        set_host(self._host())
+        self.ip_var.set(HOST)
+        self._log('正在从 ARP 表获取 %s 的 MAC…' % HOST, 'info')
+        threading.Thread(target=self._mac_thread, daemon=True).start()
+
+    def _mac_thread(self):
+        mac = arp_mac(HOST)
+        if mac:
+            self.q.put(('mac', mac, ''))
+            self._log('已获取光猫 MAC：%s；电信版 su 密码为 MAC 后六位小写。' % mac, 'ok')
+        else:
+            self._log('未能从 ARP 表获取 MAC，请确认电脑与光猫二层直通，或手动输入完整 MAC/后六位。', 'warn')
+
     def _redetect(self):
         set_host(self._host())
         self.ip_var.set(HOST)
@@ -616,6 +798,10 @@ class App:
         threading.Thread(target=self._detect_thread, daemon=True).start()
 
     def _detect_thread(self):
+        mac = arp_mac(HOST)
+        if mac:
+            self.q.put(('mac', mac, ''))
+            self._log('ARP 获取 MAC：%s。' % mac, 'ok')
         m = detect_model()
         if m:
             self.q.put(('model', m, ''))
@@ -656,9 +842,16 @@ class App:
                     self.status.configure(text=a)
                     self._set_buttons(True)
                 elif kind == 'model':
-                    self.model = a
-                    self.model_var.set(a)
-                    self._refresh_cred()
+                    # 8080 隐藏入口只能识别电信版家族，不能区分 H01/H10-CT；
+                    # 用户已手动选择 H10-CT 时不要强行跳回 H01。
+                    if a == 'h01' and self.model == 'h10ct':
+                        self._log('检测到电信版维护入口；PT1500-H01 与 PT1570-H10-CT 流程相同，保留当前机型选择。', 'info')
+                    else:
+                        self.model = a
+                        self.model_var.set(a)
+                        self._refresh_cred()
+                elif kind == 'mac':
+                    self._apply_mac(a)
                 elif kind == 'detect_done':
                     self._set_buttons(True)
         except queue.Empty:
@@ -691,6 +884,8 @@ class App:
         self._reset_log(title)  # 点击后自动刷新日志
         cfg = dict(MODELS[self.model])
         cfg['host'] = HOST
+        cfg['model_key'] = self.model
+        cfg['mac'] = self.mac_var.get().strip()
 
         def worker():
             try:
