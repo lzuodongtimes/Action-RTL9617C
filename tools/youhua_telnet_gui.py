@@ -47,16 +47,14 @@ MODELS = {
     'h10ct': {
         'name': 'PT1570-H10-CT', 'carrier': '中国电信', 'platform': 'RTL9617C · 2.5G',
         'host': '192.168.1.1',
-        'cgi_paths': [
-            'http://{h}:8080/cgi-bin/abcdidfope94e0934jiewru8ew414.cgi',
-            'http://{h}/cgi-bin/abcdidfope94e0934jiewru8ew414.cgi',
+        'enable_paths': [
+            'http://{h}:8080/enableTelnet.cmd',
         ],
+        'enable_persistent': True,
         'telnet_user': 'admin', 'telnet_pass': 'TeleCom_1234', 'su_pass': '',
         'mac_su': True,
-        'persist': 'autostart',
-        'autostart_dir': '/opt/upt/apps',
-        'autostart_file': '/opt/upt/apps/yhdiag',
-        'cgi': 'http://{h}:8080/cgi-bin/abcdidfope94e0934jiewru8ew414.cgi',
+        'persist': 'direct_cmd',
+        'enable_entry': 'http://{h}:8080/enableTelnet.cmd',
     },
 }
 
@@ -321,22 +319,37 @@ def act_open(cfg, log, model):
         log('正在提交临时开启指令…')
         r10_web_form(op, 1)
     else:
-        log('正在触发隐藏服务入口…')
+        enable_paths = cfg.get('enable_paths') or cfg.get('cgi_paths') or []
+        if cfg.get('enable_persistent'):
+            log('正在请求电信版 Telnet 开启/固化入口…')
+        else:
+            log('正在触发隐藏服务入口…')
         ok = None
-        for url in [u.format(h=cfg['host']) for u in cfg['cgi_paths']]:
-            st, _, _ = http_get(url, timeout=8)
-            if st == 200: ok = url; break
+        for url in [u.format(h=cfg['host']) for u in enable_paths]:
+            st, _, body = http_get(url, timeout=8)
+            if st == 200:
+                ok = url
+                break
         if not ok:
-            log('[错误] 所有入口均访问失败，请确认设备在线。', 'err'); return
-        log('入口触发成功。', 'ok')
+            log('[错误] 所有入口均访问失败，请确认已登录光猫后台且设备在线。', 'err'); return
+        log('入口触发成功：%s' % ok, 'ok')
     time.sleep(1)
     state = port_open(cfg['host'])
-    log(('[成功] Telnet 服务已开启，端口 23 可用（重启后失效）。' if state else '[警告] 端口 23 暂未开放，请稍后重试。'),
-        'ok' if state else 'warn')
+    if state and cfg.get('enable_persistent'):
+        log('[成功] Telnet 端口 23 可用；该机型入口实测会直接固化 Telnet，通常无需再执行“固化服务”。', 'ok')
+    elif state:
+        log('[成功] Telnet 服务已开启，端口 23 可用（重启后失效）。', 'ok')
+    else:
+        log('[警告] 端口 23 暂未开放，请稍后重试。', 'warn')
 
 
 def act_persist(cfg, log, model):
     log('【固化 Telnet 服务】开始，机型：%s' % cfg['name'])
+    if cfg.get('persist') == 'direct_cmd' or cfg.get('enable_persistent'):
+        log('[跳过] %s 访问 enableTelnet.cmd 后已直接固化 Telnet，不再改写 yhdiag 或添加开机脚本。'
+            % cfg['name'], 'warn')
+        log('如重启后 Telnet 未保持，请把实际启动输出和版本信息发回，再补充机型专用固化方案。', 'info')
+        return
     t = get_root(cfg, log)
     if not t: return
     if model == 'r10':
@@ -385,6 +398,11 @@ def act_persist(cfg, log, model):
 
 def act_restore(cfg, log, model):
     log('【恢复出厂设置】开始（仅恢复 Telnet 相关设置）…')
+    if cfg.get('persist') == 'direct_cmd' or cfg.get('enable_persistent'):
+        log('[未执行] %s 的 enableTelnet.cmd 固化关闭/恢复方法尚未验证。'
+            '为避免误删厂商 yhdiag 启动脚本，本次不做设备端修改。' % cfg['name'], 'err')
+        log('请先在真机确认关闭命令或配置项；当前可通过 Web 后台恢复出厂配置撤销相关改动。', 'warn')
+        return
     t = get_root(cfg, log)
     if not t: return
     if model == 'r10':
@@ -709,10 +727,11 @@ class App:
         else:
             su_password = telecom_su_password(self.mac_var.get(), m.get('su_pass', ''))
             self.su_var.set(su_password or '确认光猫IP或填写上方MAC后生成')
-            self.su_hint.configure(
-                text='提示：TeleCom_a6c3b2（MAC 地址后六位小写）。'
-                     '点“确认光猫IP”可自动获取，也可在上方 MAC 框手动输入完整 MAC 或六位后缀。'
-            )
+            hint = ('提示：TeleCom_a6c3b2（MAC 地址后六位小写）。'
+                    '点“确认光猫IP”可自动获取，也可在上方 MAC 框手动输入完整 MAC 或六位后缀。')
+            if m.get('enable_persistent'):
+                hint += '该机型访问 enableTelnet.cmd 后会直接固化，无需再点“固化服务”。'
+            self.su_hint.configure(text=hint)
 
             self._cred_label(row, 'Telnet 用户名')
             self._cred_readonly(row, 'admin')
@@ -731,16 +750,40 @@ class App:
                 row=row, column=2, sticky='w', padx=(8, 0), pady=3)
             row += 1
 
-            cgi_text = '主 %s\n备 %s' % (
-                m['cgi_paths'][0].format(h=h), m['cgi_paths'][1].format(h=h))
-            self._cred_label(row, '隐藏 CGI 入口')
-            self._cred_readonly(row, cgi_text, height=2)
+            if m.get('enable_paths'):
+                entry_text = '\n'.join(u.format(h=h) for u in m['enable_paths'])
+                self._cred_label(row, 'Telnet 入口')
+                self._cred_readonly(row, entry_text, height=1)
+            else:
+                entry_text = '主 %s\n备 %s' % (
+                    m['cgi_paths'][0].format(h=h), m['cgi_paths'][1].format(h=h))
+                self._cred_label(row, '隐藏 CGI 入口')
+                self._cred_readonly(row, entry_text, height=2)
             row += 1
+        self._update_model_buttons()
+
+    def _update_model_buttons(self):
+        if self.model == 'h10ct':
+            self.btn_open.configure(text='① 开启并固化 Telnet（enableTelnet.cmd）')
+            self.btn_persist.configure(
+                text='② 无需额外固化（开启入口已固化）', state='disabled')
+            self.btn_restore.configure(
+                text='③ 自动恢复未验证（暂不修改）', state='disabled')
+        else:
+            self.btn_open.configure(text='① 开启临时 Telnet（重启后失效）')
+            self.btn_persist.configure(
+                text='② 固化 Telnet 服务（重启保持）',
+                state='normal' if not self.busy else 'disabled')
+            self.btn_restore.configure(
+                text='③ 恢复出厂设置（仅撤销 Telnet 改动）',
+                state='normal' if not self.busy else 'disabled')
 
     def _set_buttons(self, on):
         state = 'normal' if on else 'disabled'
         for b in self.act_buttons:
             b.configure(state=state)
+        if on:
+            self._update_model_buttons()
 
     def _copy(self, val):
         try:
