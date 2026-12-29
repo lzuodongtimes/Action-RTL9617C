@@ -103,7 +103,7 @@ jobs:
           "source=tools/youhua_telnet_gui.py" | Out-File -Encoding utf8 -Append release/README.txt
           @'
 
-          === PT1570-H01 CT电信版 开启 Telnet 方法 ===
+          === PT1500-H01 / PT1570-H10-CT 电信版开启 Telnet 方法 ===
           1. 浏览器打开 http://192.168.1.1
              用户名：telecomadmin
              密码：nE7jA%5m
@@ -113,7 +113,9 @@ jobs:
              账号：admin
              密码：TeleCom_1234
           4. 提权：su
-             密码：TeleCom_ff3c08（MAC 地址小写后六位）
+             密码：TeleCom_<MAC后六位小写>
+             例如 MAC 为 FC:34:E2:FF:3C:08 时，密码为 TeleCom_ff3c08。
+             GUI 可通过 ARP 自动获取 MAC，也可手动输入 MAC 或六位后缀。
           '@ | Out-File -Encoding utf8 -Append release/README.txt
           Get-ChildItem release | Format-Table Name,Length
 
@@ -145,11 +147,12 @@ jobs:
             echo "- 构建号: r${GITHUB_RUN_NUMBER}"
             echo "- 校验和、开 Telnet 方法见附带 README.txt"
             echo ""
-            echo "=== PT1570-H01 CT电信版 开启 Telnet 方法 ==="
+            echo "=== PT1500-H01 / PT1570-H10-CT 电信版开启 Telnet 方法 ==="
             echo "1. 浏览器打开 http://192.168.1.1，用户名：telecomadmin，密码：nE7jA%5m"
             echo "2. 登录后打开 http://192.168.1.1:8080/enableTelnet.cmd 开启 Telnet"
             echo "3. Telnet 账号：admin，密码：TeleCom_1234"
-            echo "4. 提权：su，密码：TeleCom_ff3c08（MAC 地址小写后六位）"
+            echo "4. 提权密码为 TeleCom_ 加 MAC 后六位小写；例如 FC:34:E2:FF:3C:08 对应 TeleCom_ff3c08。"
+            echo "   GUI 支持自动读取 ARP MAC，也可手动输入完整 MAC 或六位后缀。"
             echo ""
             echo "commit_sha: $(git rev-parse HEAD)"
           } > release.txt
