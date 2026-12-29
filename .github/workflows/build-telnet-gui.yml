@@ -105,6 +105,20 @@ jobs:
           "sha256=$hash" | Out-File -Encoding utf8 release/README.txt
           "size=$size bytes" | Out-File -Encoding utf8 -Append release/README.txt
           "source=tools/youhua_telnet_gui.py" | Out-File -Encoding utf8 -Append release/README.txt
+          @'
+
+          === PT1570-H01 CT电信版 开启 Telnet 方法 ===
+          1. 浏览器打开 http://192.168.1.1
+             用户名：telecomadmin
+             密码：nE7jA%5m
+          2. 登录后打开以下地址开启 Telnet：
+             http://192.168.1.1:8080/enableTelnet.cmd
+          3. Telnet 登录：
+             账号：admin
+             密码：TeleCom_1234
+          4. 提权：su
+             密码：TeleCom_ff3c08（MAC 地址小写后六位）
+          '@ | Out-File -Encoding utf8 -Append release/README.txt
           Get-ChildItem release | Format-Table Name,Length
 
       - uses: actions/upload-artifact@v4
@@ -120,11 +134,20 @@ jobs:
           TAG: ${{ inputs.release_tag }}
         run: |
           $assets = @("release/$env:EXE_NAME.exe", "release/README.txt")
+          $notes = @'
+          PT1570-R10 / PT1500-H01 双机型。下载 exe 直接运行，需与光猫同网段（192.168.1.8 直连）。
+
+          === PT1570-H01 CT电信版 开启 Telnet 方法 ===
+          1. 浏览器打开 http://192.168.1.1，用户名：telecomadmin，密码：nE7jA%5m
+          2. 登录后打开 http://192.168.1.1:8080/enableTelnet.cmd 开启 Telnet
+          3. Telnet 账号：admin，密码：TeleCom_1234
+          4. 提权：su，密码：TeleCom_ff3c08（MAC 地址小写后六位）
+          '@
           if (gh release view $env:TAG --repo $env:GITHUB_REPOSITORY 2>$null) {
             gh release upload $env:TAG --repo $env:GITHUB_REPOSITORY --clobber $assets
           } else {
             gh release create $env:TAG --repo $env:GITHUB_REPOSITORY --target main `
               --title "友华光猫 Telnet 运维助手 (Windows)" `
-              --notes "PT1570-R10 / PT1500-H01 双机型。下载 exe 直接运行，需与光猫同网段（192.168.1.8 直连）。" $assets
+              --notes $notes $assets
           }
           Write-Host "发布完成: https://github.com/$env:GITHUB_REPOSITORY/releases/tag/$env:TAG"
