@@ -103,19 +103,18 @@ jobs:
           "source=tools/youhua_telnet_gui.py" | Out-File -Encoding utf8 -Append release/README.txt
           @'
 
-          === PT1500-H01 / PT1570-H10-CT 电信版开启 Telnet 方法 ===
+          === PT1570-H10-CT 电信版开启 Telnet 方法 ===
           1. 浏览器打开 http://192.168.1.1
              用户名：telecomadmin
              密码：nE7jA%5m
-          2. 登录后打开以下地址开启 Telnet：
-             http://192.168.1.1:8080/enableTelnet.cmd
-          3. Telnet 登录：
-             账号：admin
-             密码：TeleCom_1234
-          4. 提权：su
-             密码：TeleCom_<MAC后六位小写>
-             例如 MAC 为 FC:34:E2:FF:3C:08 时，密码为 TeleCom_ff3c08。
-             GUI 可通过 ARP 自动获取 MAC，也可手动输入 MAC 或六位后缀。
+          2. 登录后打开 http://192.168.1.1:8080/enableTelnet.cmd
+             实测该入口会直接开启并固化 Telnet，无需再执行额外固化脚本。
+          3. Telnet 账号：admin，密码：TeleCom_1234
+          4. su 密码：TeleCom_<MAC后六位小写>
+             例如 FC:34:E2:FF:3C:08 -> TeleCom_ff3c08。
+
+          === PT1500-H01 电信版 ===
+          仍使用旧隐藏 CGI 入口和 GUI 中的固化流程；H10-CT 不要混用该方案。
           '@ | Out-File -Encoding utf8 -Append release/README.txt
           Get-ChildItem release | Format-Table Name,Length
 
@@ -147,12 +146,12 @@ jobs:
             echo "- 构建号: r${GITHUB_RUN_NUMBER}"
             echo "- 校验和、开 Telnet 方法见附带 README.txt"
             echo ""
-            echo "=== PT1500-H01 / PT1570-H10-CT 电信版开启 Telnet 方法 ==="
-            echo "1. 浏览器打开 http://192.168.1.1，用户名：telecomadmin，密码：nE7jA%5m"
-            echo "2. 登录后打开 http://192.168.1.1:8080/enableTelnet.cmd 开启 Telnet"
-            echo "3. Telnet 账号：admin，密码：TeleCom_1234"
-            echo "4. 提权密码为 TeleCom_ 加 MAC 后六位小写；例如 FC:34:E2:FF:3C:08 对应 TeleCom_ff3c08。"
-            echo "   GUI 支持自动读取 ARP MAC，也可手动输入完整 MAC 或六位后缀。"
+            echo "=== PT1570-H10-CT 电信版 ==="
+            echo "登录 telecomadmin 后访问 http://192.168.1.1:8080/enableTelnet.cmd；实测开启即固化，无需额外写 yhdiag。"
+            echo "Telnet：admin / TeleCom_1234；su 密码为 TeleCom_<MAC后六位小写>，例如 TeleCom_ff3c08。"
+            echo ""
+            echo "=== PT1500-H01 电信版 ==="
+            echo "仍使用旧隐藏 CGI 入口和 GUI 固化流程；H10-CT 不要混用该方案。"
             echo ""
             echo "commit_sha: $(git rev-parse HEAD)"
           } > release.txt
