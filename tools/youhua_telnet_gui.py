@@ -550,6 +550,10 @@ class App:
         self.ip_entry = ttk.Entry(iprow, textvariable=self.ip_var, width=18)
         self.ip_entry.pack(side='left')
         ttk.Button(iprow, text='确认光猫IP', command=self._redetect).pack(side='left', padx=(8, 0))
+        ttk.Label(iprow, text='MAC（可选）').pack(side='left', padx=(16, 8))
+        self.mac_entry = ttk.Entry(iprow, textvariable=self.mac_var, width=20)
+        self.mac_entry.pack(side='left')
+        self.mac_entry.bind('<KeyRelease>', self._on_mac_edited)
 
         self.dev_info = ttk.Label(dev, text='', foreground='#656D76')
         self.dev_info.grid(row=2, column=0, columnspan=3, sticky='w', pady=(6, 0))
@@ -686,6 +690,7 @@ class App:
         m = MODELS[self.model]
         h = self._host()
         self.dev_info.configure(text='%s  ·  %s  ·  管理地址 %s' % (m['carrier'], m['platform'], h))
+        self.mac_entry.configure(state='disabled' if self.model == 'r10' else 'normal')
 
         row = 0
         if self.model == 'r10':
@@ -703,12 +708,10 @@ class App:
                 row += 1
         else:
             su_password = telecom_su_password(self.mac_var.get(), m.get('su_pass', ''))
-            self.su_var.set(su_password or '输入/获取 MAC 后生成')
+            self.su_var.set(su_password or '确认光猫IP或填写上方MAC后生成')
             self.su_hint.configure(
-                text='%s 电信版 su 密码规则：TeleCom_ + 光猫 MAC 后六位小写。'
-                     '示例：FC:34:E2:FF:3C:08 → TeleCom_ff3c08。'
-                     '可点“获取MAC”自动读取，也可手动输入完整 MAC 或六位后缀。'
-                % m['name']
+                text='提示：TeleCom_a6c3b2（MAC 地址后六位小写）。'
+                     '点“确认光猫IP”可自动获取，也可在上方 MAC 框手动输入完整 MAC 或六位后缀。'
             )
 
             self._cred_label(row, 'Telnet 用户名')
@@ -717,18 +720,6 @@ class App:
 
             self._cred_label(row, 'Telnet 密码')
             self._cred_readonly(row, 'TeleCom_1234')
-            row += 1
-
-            self._cred_label(row, '光猫 MAC')
-            mac_entry = ttk.Entry(self.cred_body, textvariable=self.mac_var)
-            mac_entry.grid(row=row, column=1, sticky='ew', pady=3)
-            mac_entry.bind('<KeyRelease>', self._on_mac_edited)
-            ttk.Button(self.cred_body, text='⧉ 复制', width=8,
-                       command=lambda: self._copy(self.mac_var.get())).grid(
-                row=row, column=2, sticky='w', padx=(8, 0), pady=3)
-            ttk.Button(self.cred_body, text='获取MAC', width=9,
-                       command=self._detect_mac_click).grid(
-                row=row, column=3, sticky='w', padx=(8, 0), pady=3)
             row += 1
 
             self._cred_label(row, 'su提权密码')
@@ -766,7 +757,7 @@ class App:
     def _on_mac_edited(self, _=None):
         if self.model != 'r10':
             fallback = MODELS[self.model].get('su_pass', '')
-            self.su_var.set(telecom_su_password(self.mac_var.get(), fallback) or '输入/获取 MAC 后生成')
+            self.su_var.set(telecom_su_password(self.mac_var.get(), fallback) or '确认光猫IP或填写上方MAC后生成')
 
     def _apply_mac(self, mac):
         if not mac:
@@ -774,7 +765,7 @@ class App:
         self.mac_var.set(mac)
         if self.model != 'r10':
             fallback = MODELS[self.model].get('su_pass', '')
-            self.su_var.set(telecom_su_password(mac, fallback) or '输入/获取 MAC 后生成')
+            self.su_var.set(telecom_su_password(mac, fallback) or '确认光猫IP或填写上方MAC后生成')
 
     def _detect_mac_click(self):
         set_host(self._host())
