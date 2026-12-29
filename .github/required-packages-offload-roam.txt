@@ -1,0 +1,26 @@
+# offload + 方案A 漫游版附加闸门（在 .github/required-packages.txt 之后追加校验）
+# 语法同主清单：包名 = defconfig 后必须为 y；!name = 必须不启用
+#
+# 先完整保留 offload 版闸门
+#   kmod-nft-fullcone  FullCone NAT 内核模块（fw4 option fullcone）
+#   kmod-nft-bridge    bridge family 流表（桥接流才能进硬件卸载）
+#   kmod-nft-offload   flowtable 卸载支持
+#   kmod-nf-flow       flowtable 框架本体
+kmod-nft-fullcone
+kmod-nft-bridge
+kmod-nft-offload
+kmod-nf-flow
+# L2TP/PPTP VPN（与 configs/rtl9617c-offload.config 对应）
+kmod-l2tp
+kmod-pppol2tp
+kmod-pptp
+xl2tpd
+ppp-mod-pppol2tp
+ppp-mod-pptp
+luci-proto-ppp
+#
+# 方案A 新增：DAWN 漫游控制器 + LuCI 中文界面 + 简体中文语言包 + 节点发现
+dawn
+luci-app-dawn
+luci-i18n-dawn-zh-cn
+umdns
