@@ -1,11 +1,10 @@
 # 友华光猫 Telnet 运维助手 —— Windows exe 编译
-# 源码：tools/youhua_telnet_gui.py（R10/H01 双机型，与 ZTE 工具箱统一的浅色界面 + 整页滚动）
+# 源码：tools/youhua_telnet_gui.py
 # 手动触发；PyInstaller 单文件打包（--onefile --windowed，无控制台黑框）；
-# 产物上传 Artifact，并可选发布到 Release（默认 tag: telnet-gui-latest，重复构建覆盖）。
+# 每次发布新建带日期与构建号的 Release（与其他固件 Release 一致），自动保留最近 3 个。
 #
 # 使用：Actions 页选本 workflow → Run workflow。
 #   publish=true  同时发布到 Release（默认）；false 只上传 Artifact。
-#   release_tag   发布到的 Release tag。
 #
 name: Build Telnet GUI (Windows exe)
 
@@ -13,17 +12,13 @@ on:
   workflow_dispatch:
     inputs:
       publish:
-        description: '发布到 Release（默认发布）'
+        description: '发布到 Release（默认发布，新建带日期 tag）'
         required: true
         default: 'true'
         type: choice
         options:
           - 'true'
           - 'false'
-      release_tag:
-        description: 'Release tag（默认 telnet-gui-latest，重复构建覆盖）'
-        required: false
-        default: 'telnet-gui-latest'
 
 permissions:
   contents: write
@@ -33,6 +28,7 @@ env:
   TZ: Asia/Shanghai
   PYTHON_VERSION: '3.11'
   EXE_NAME: YouhuaTelnetTool
+  RELEASE_PREFIX: telnet-gui-
 
 jobs:
   build:
@@ -121,33 +117,85 @@ jobs:
           '@ | Out-File -Encoding utf8 -Append release/README.txt
           Get-ChildItem release | Format-Table Name,Length
 
+      - name: 打包源码快照
+        shell: bash
+        run: |
+          tar -czf release/youhua-telnet-gui-src.tar.gz tools/youhua_telnet_gui.py .github/workflows/build-telnet-gui.yml
+          ls -lh release
+
       - uses: actions/upload-artifact@v4
         with:
           name: YouhuaTelnetTool-windows-x64
           path: release/*
           if-no-files-found: error
 
-      - name: 发布到 Release
+      - name: Generate release tag and notes
+        id: tag
         if: ${{ inputs.publish == 'true' }}
-        env:
-          GH_TOKEN: ${{ secrets.RELEASE_TOKEN || secrets.GITHUB_TOKEN }}
-          TAG: ${{ inputs.release_tag }}
+        shell: bash
         run: |
-          $assets = @("release/$env:EXE_NAME.exe", "release/README.txt")
-          $notes = @'
-          PT1570-R10 / PT1500-H01 双机型。下载 exe 直接运行，需与光猫同网段（192.168.1.8 直连）。
+          COMMIT_SHORT="$(git rev-parse --short HEAD)"
+          TAG="${RELEASE_PREFIX}$(date +"%Y.%m.%d")-${COMMIT_SHORT}-r${GITHUB_RUN_NUMBER}"
+          echo "release_tag=$TAG" >> "$GITHUB_OUTPUT"
+          {
+            echo "友华光猫 Telnet 运维助手 (Windows exe)"
+            echo ""
+            echo "- 源码: \`tools/youhua_telnet_gui.py\` (\`${COMMIT_SHORT}\`)"
+            echo "- 构建: $(date +'%Y-%m-%d %H:%M:%S %Z')"
+            echo "- 构建号: r${GITHUB_RUN_NUMBER}"
+            echo "- 校验和、开 Telnet 方法见附带 README.txt"
+            echo ""
+            echo "=== PT1570-H01 CT电信版 开启 Telnet 方法 ==="
+            echo "1. 浏览器打开 http://192.168.1.1，用户名：telecomadmin，密码：nE7jA%5m"
+            echo "2. 登录后打开 http://192.168.1.1:8080/enableTelnet.cmd 开启 Telnet"
+            echo "3. Telnet 账号：admin，密码：TeleCom_1234"
+            echo "4. 提权：su，密码：TeleCom_ff3c08（MAC 地址小写后六位）"
+            echo ""
+            echo "commit_sha: $(git rev-parse HEAD)"
+          } > release.txt
+          echo "status=success" >> "$GITHUB_OUTPUT"
 
-          === PT1570-H01 CT电信版 开启 Telnet 方法 ===
-          1. 浏览器打开 http://192.168.1.1，用户名：telecomadmin，密码：nE7jA%5m
-          2. 登录后打开 http://192.168.1.1:8080/enableTelnet.cmd 开启 Telnet
-          3. Telnet 账号：admin，密码：TeleCom_1234
-          4. 提权：su，密码：TeleCom_ff3c08（MAC 地址小写后六位）
-          '@
-          if (gh release view $env:TAG --repo $env:GITHUB_REPOSITORY 2>$null) {
-            gh release upload $env:TAG --repo $env:GITHUB_REPOSITORY --clobber $assets
-          } else {
-            gh release create $env:TAG --repo $env:GITHUB_REPOSITORY --target main `
-              --title "友华光猫 Telnet 运维助手 (Windows)" `
-              --notes $notes $assets
-          }
-          Write-Host "发布完成: https://github.com/$env:GITHUB_REPOSITORY/releases/tag/$env:TAG"
+      - name: Upload to release
+        if: steps.tag.outputs.status == 'success'
+        uses: softprops/action-gh-release@v2
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        with:
+          tag_name: ${{ steps.tag.outputs.release_tag }}
+          body_path: release.txt
+          make_latest: true
+          fail_on_unmatched_files: true
+          files: |
+            release/YouhuaTelnetTool.exe
+            release/README.txt
+            release/youhua-telnet-gui-src.tar.gz
+
+      - name: Verify release assets
+        if: steps.tag.outputs.status == 'success'
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ steps.tag.outputs.release_tag }}
+        run: |
+          set -eu
+          ASSETS="$(gh api "repos/$GITHUB_REPOSITORY/releases/tags/$TAG" --jq '.assets[].name')"
+          echo "$ASSETS"
+          echo "$ASSETS" | grep -q 'YouhuaTelnetTool\.exe$'
+          echo "$ASSETS" | grep -q 'youhua-telnet-gui-src\.tar\.gz$'
+          echo "$ASSETS" | grep -q 'README\.txt$'
+
+      - name: Remove old Releases
+        if: steps.tag.outputs.status == 'success'
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          CUR_TAG: ${{ steps.tag.outputs.release_tag }}
+        run: |
+          set -eu
+          gh api "repos/$GITHUB_REPOSITORY/releases?per_page=100" --jq \
+            "[.[] | select((.tag_name | startswith(\"$RELEASE_PREFIX\")) and .tag_name != \"telnet-gui-latest\" and .tag_name != \"$CUR_TAG\") | sort_by(.created_at) | reverse | .[3:][] | .tag_name]" > /tmp/old-tags.txt
+          while IFS= read -r tag; do
+            [ -z "$tag" ] && continue
+            echo "删除旧 GUI release: $tag"
+            gh release delete --repo "$GITHUB_REPOSITORY" "$tag" --yes --cleanup-tag || echo "警告：$tag 删除失败，跳过"
+          done < /tmp/old-tags.txt
