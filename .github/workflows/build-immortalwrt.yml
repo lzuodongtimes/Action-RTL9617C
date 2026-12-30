@@ -302,6 +302,22 @@ jobs:
           ./feeds/rtl9617c/apply-luci-patches.sh || true
         fi
 
+    - name: 同步 WFO ABI 内核头（feed 子模块 → 主树）
+      run: |
+        set -euo pipefail
+        # feed 的 rtl9617c-wfo 子模块升级（ABI v5）后，主树内核头可能仍停留在旧 ABI，
+        # 导致 kmod/wfo.c 报 'rtl9617c_wfo_host_ops' has no member named 'account_ni_tx_ack'
+        # 或 'rtl9617c_wfo_tx_info' has no member named 'port'。
+        # 以 feed 子模块头为唯一真源同步到内核树，保证 rtw89 与 wfo.ko ABI 一致。
+        SRC="/workdir/packages-src/include/linux"
+        DST="/workdir/openwrt/target/linux/taurus/files-6.18/include/linux"
+        [ -f "$SRC/rtl9617c-wfo.h" ] || { echo "::error::feed 缺少 rtl9617c-wfo.h"; exit 1; }
+        install -Dm644 "$SRC/rtl9617c-wfo.h" "$DST/rtl9617c-wfo.h"
+        if [ -f "$SRC/rtl9617c/pe/tx-ownership.h" ]; then
+          install -Dm644 "$SRC/rtl9617c/pe/tx-ownership.h" "$DST/rtl9617c/pe/tx-ownership.h"
+        fi
+        echo "✅ WFO ABI 已同步: $(grep -m1 RTL9617C_WFO_ABI_VERSION "$DST/rtl9617c-wfo.h")"
+
     - name: Install feeds
       run: |
         cd openwrt
