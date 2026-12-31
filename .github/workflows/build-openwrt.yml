@@ -307,9 +307,19 @@ jobs:
         # 导致 kmod/wfo.c 报 'rtl9617c_wfo_host_ops' has no member named 'account_ni_tx_ack'
         # 或 'rtl9617c_wfo_tx_info' has no member named 'port'。
         # 以 feed 子模块头为唯一真源同步到内核树，保证 rtw89 与 wfo.ko ABI 一致。
-        SRC="/workdir/packages-src/include/linux"
+        WFO_INC=""
+        for d in \
+          "/workdir/packages-src/rtl9617c-wfo/include/linux" \
+          "/workdir/packages-src/include/linux"; do
+          if [ -f "$d/rtl9617c-wfo.h" ]; then WFO_INC="$d"; break; fi
+        done
         DST="/workdir/openwrt/target/linux/taurus/files-6.18/include/linux"
-        [ -f "$SRC/rtl9617c-wfo.h" ] || { echo "::error::feed 缺少 rtl9617c-wfo.h"; exit 1; }
+        if [ -z "$WFO_INC" ]; then
+          echo "::error::feed 缺少 rtl9617c-wfo.h（已检查 rtl9617c-wfo 子模块和旧版 include 目录）"
+          find /workdir/packages-src -maxdepth 5 -name rtl9617c-wfo.h -print 2>/dev/null || true
+          exit 1
+        fi
+        SRC="$WFO_INC"
         install -Dm644 "$SRC/rtl9617c-wfo.h" "$DST/rtl9617c-wfo.h"
         if [ -f "$SRC/rtl9617c/pe/tx-ownership.h" ]; then
           install -Dm644 "$SRC/rtl9617c/pe/tx-ownership.h" "$DST/rtl9617c/pe/tx-ownership.h"
