@@ -1,0 +1,120 @@
+--- a/target/linux/rtl9617c/files-6.18/drivers/pci/controller/dwc/pcie-taurus.c
++++ b/target/linux/rtl9617c/files-6.18/drivers/pci/controller/dwc/pcie-taurus.c
+@@ -58,6 +58,10 @@
+ 	struct reset_control *device_reset;
+ 	struct reset_control *device_power;
+ 	struct gpio_desc *perst;
++
++	struct clk *clk;
++	bool power_off;
++	struct mutex power_lock;
+ 
+ 	struct phy *phy[MAX_LANE_NUM];
+ 	resource_size_t serdes_size;
+@@ -200,6 +204,61 @@
+ 
+ static int taurus_pcie_device_reset(struct taurus_pcie *pcie);
+ static unsigned int taurus_pcie_ltssm(struct taurus_pcie *pcie);
++static void taurus_pcie_perst_assert(struct taurus_pcie *pcie);
++static void taurus_pcie_phy_power_off(struct taurus_pcie *pcie);
++static int taurus_pcie_host_reset(struct taurus_pcie *pcie);
++
++static ssize_t taurus_pcie_power_show(struct device *dev,
++				      struct device_attribute *attr, char *buf)
++{
++	struct taurus_pcie *pcie = dev_get_drvdata(dev);
++
++	return sysfs_emit(buf, "%s\n", pcie->power_off ? "off" : "on");
++}
++
++static ssize_t taurus_pcie_power_store(struct device *dev,
++				       struct device_attribute *attr,
++				       const char *buf, size_t count)
++{
++	struct taurus_pcie *pcie = dev_get_drvdata(dev);
++	int ret = 0;
++
++	mutex_lock(&pcie->power_lock);
++	if (sysfs_streq(buf, "off")) {
++		if (pcie->power_off)
++			goto out;
++		mutex_lock(&pcie->serdes_lock);
++		taurus_pcie_perst_assert(pcie);
++		reset_control_assert(pcie->core_reset);
++		reset_control_assert(pcie->phy_reset);
++		taurus_pcie_phy_power_off(pcie);
++		mutex_unlock(&pcie->serdes_lock);
++		if (pcie->clk)
++			clk_disable_unprepare(pcie->clk);
++		pcie->power_off = true;
++	} else if (sysfs_streq(buf, "on")) {
++		if (!pcie->power_off)
++			goto out;
++		if (pcie->clk) {
++			ret = clk_prepare_enable(pcie->clk);
++			if (ret)
++				goto out;
++		}
++		ret = taurus_pcie_host_reset(pcie);
++		if (ret) {
++			if (pcie->clk)
++				clk_disable_unprepare(pcie->clk);
++			goto out;
++		}
++		pcie->power_off = false;
++	} else {
++		ret = -EINVAL;
++	}
++out:
++	mutex_unlock(&pcie->power_lock);
++	return ret ? ret : count;
++}
++static DEVICE_ATTR_RW(power);
+ 
+ static ssize_t taurus_pcie_device_reset_store(struct device *dev,
+ 					       struct device_attribute *attr,
+@@ -284,6 +343,7 @@
+ static struct attribute *taurus_pcie_attrs[] = {
+ 	&dev_attr_device_reset.attr,
+ 	&dev_attr_serdes_phy.attr,
++	&dev_attr_power.attr,
+ 	NULL,
+ };
+ 
+@@ -1415,7 +1475,6 @@
+ 	struct taurus_pcie *pcie;
+ 	struct dw_pcie *pci;
+ 	struct resource *res;
+-	struct clk *clk;
+ 	unsigned int i;
+ 	int lanes, ret;
+ 
+@@ -1432,11 +1491,16 @@
+ 	pcie->pci = pci;
+ 	raw_spin_lock_init(&pcie->intr_lock);
+ 	mutex_init(&pcie->serdes_lock);
++	mutex_init(&pcie->power_lock);
+ 	platform_set_drvdata(pdev, pcie);
+ 
+-	clk = devm_clk_get_enabled(dev, NULL);
+-	if (IS_ERR(clk))
+-		return dev_err_probe(dev, PTR_ERR(clk),
++	pcie->clk = devm_clk_get(dev, NULL);
++	if (IS_ERR(pcie->clk))
++		return dev_err_probe(dev, PTR_ERR(pcie->clk),
++				     "failed to get bus clock\n");
++	ret = clk_prepare_enable(pcie->clk);
++	if (ret)
++		return dev_err_probe(dev, ret,
+ 				     "failed to enable bus clock\n");
+ 
+ 	ret = taurus_soc_data_get(&soc);
+@@ -1550,6 +1614,8 @@
+ {
+ 	struct taurus_pcie *pcie = platform_get_drvdata(pdev);
+ 
++	if (pcie->clk && !pcie->power_off)
++		clk_disable_unprepare(pcie->clk);
+ 	dw_pcie_host_deinit(&pcie->pci->pp);
+ }
+ 

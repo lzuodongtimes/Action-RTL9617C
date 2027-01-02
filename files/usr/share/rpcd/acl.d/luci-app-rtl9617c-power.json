@@ -1,0 +1,15 @@
+{
+	"luci-app-rtl9617c-power": {
+		"description": "Grant access to RTL9617C PT1570 FXS and Wi-Fi chip power switches",
+		"read": {
+			"ubus": {
+				"luci.rtl9617c-power": [ "status" ]
+			}
+		},
+		"write": {
+			"ubus": {
+				"luci.rtl9617c-power": [ "set_power" ]
+			}
+		}
+	}
+}

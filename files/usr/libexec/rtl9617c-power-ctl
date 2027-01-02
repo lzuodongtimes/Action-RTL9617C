@@ -1,0 +1,111 @@
+#!/bin/sh
+# RTL9617C PT1570 hardware chip power switch.
+# Usage: rtl9617c-power-ctl <fxs|wifi|status> [on|off]
+#
+# Wi-Fi off: stop wpad -> unload rtw89 chip modules -> remove PCI endpoints ->
+#            assert PERST#/core/phy reset -> SerDes phy_power_off -> gate_pcie0/1 clk off.
+# Wi-Fi on : gate_pcie0/1 clk on -> taurus_pcie_host_reset() (SerDes calibrate +
+#            phy_power_on + deassert resets + PERST#) -> PCI rescan -> load rtw89 ->
+#            start wpad / wifi up.  No reboot needed.
+# FXS off  : stop optional voice daemons -> rmmod rtl9617c_fxs (driver remove calls
+#            fxs_powerdown_slic_locked() -> VP886 DISCONNECT + SWCTRL=0 + HWRESET,
+#            ssp0_dma_stop(), restores pinmux).
+# FXS on   : modprobe rtl9617c_fxs (full probe + SLIC re-init).  No reboot needed.
+
+CTRLS="f4325000.pcie f4326000.pcie"
+PCI_DEVS="0000:01:00.0 0001:01:00.0"
+FXS_CHIP="/sys/class/fxs/fxs0/chip"
+
+power_read() {
+	cat "/sys/devices/platform/soc/$1/power" 2>/dev/null || echo unknown
+}
+
+status() {
+	f="off"
+	[ -r "$FXS_CHIP" ] && f="on"
+	p0=$(power_read f4325000.pcie)
+	p1=$(power_read f4326000.pcie)
+	w="off"
+	[ "$p0" = "on" -o "$p1" = "on" ] && w="on"
+	echo "fxs=$f wifi=$w pcie0=$p0 pcie1=$p1"
+}
+
+fxs_off() {
+	for svc in rtl9617c-fxs-sip rtl9617c-fxs-h248 rtl9617c-fxs-v90d; do
+		if [ -x "/etc/init.d/$svc" ]; then
+			"/etc/init.d/$svc" stop >/dev/null 2>&1 || :
+		fi
+	done
+	rmmod rtl9617c_fxs >/dev/null 2>&1 || :
+	sleep 1
+	[ -r "$FXS_CHIP" ] && return 1
+	return 0
+}
+
+fxs_on() {
+	modprobe rtl9617c_fxs >/dev/null 2>&1 || :
+	# SLIC ZSI probe waits for PON SerDes PCLK; allow up to 4s
+	i=0
+	while [ $i -lt 4 ]; do
+		[ -r "$FXS_CHIP" ] && return 0
+		sleep 1
+		i=$((i + 1))
+	done
+	return 1
+}
+
+wifi_off() {
+	/etc/init.d/wpad stop >/dev/null 2>&1 || :
+	for m in rtw89_8852ce rtw89_8192xbe rtw89_8852c rtw89_8192xb rtw89_pci; do
+		rmmod "$m" >/dev/null 2>&1 || :
+	done
+	for d in $PCI_DEVS; do
+		p="/sys/bus/pci/devices/$d/remove"
+		[ -w "$p" ] && echo 1 > "$p" 2>/dev/null || :
+	done
+	for c in $CTRLS; do
+		p="/sys/devices/platform/soc/$c/power"
+		[ -w "$p" ] && echo off > "$p" 2>/dev/null || :
+	done
+	for c in $CTRLS; do
+		[ "$(power_read "$c")" = "off" ] || return 1
+	done
+	return 0
+}
+
+wifi_on() {
+	for c in $CTRLS; do
+		p="/sys/devices/platform/soc/$c/power"
+		[ -w "$p" ] && echo on > "$p" 2>/dev/null || :
+	done
+	echo 1 > /sys/bus/pci/rescan 2>/dev/null || :
+	sleep 1
+	for m in rtw89_pci rtw89_8852ce rtw89_8192xbe; do
+		modprobe "$m" >/dev/null 2>&1 || :
+	done
+	/etc/init.d/wpad start >/dev/null 2>&1 || :
+	/sbin/wifi up >/dev/null 2>&1 || :
+	for c in $CTRLS; do
+		[ "$(power_read "$c")" = "on" ] || return 1
+	done
+	return 0
+}
+
+case "$1" in
+	status) status ;;
+	fxs)
+		case "$2" in
+			off) fxs_off ;;
+			on)  fxs_on ;;
+			*)   echo "usage: $0 fxs <on|off>"; exit 2 ;;
+		esac ;;
+	wifi)
+		case "$2" in
+			off) wifi_off ;;
+			on)  wifi_on ;;
+			*)   echo "usage: $0 wifi <on|off>"; exit 2 ;;
+		esac ;;
+	*)
+		echo "usage: $0 <fxs|wifi|status> [on|off]"
+		exit 2 ;;
+esac

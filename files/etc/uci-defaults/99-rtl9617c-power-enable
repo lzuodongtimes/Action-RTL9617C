@@ -1,0 +1,4 @@
+#!/bin/sh
+# Enable the persisted chip power switch restore service on first boot.
+/etc/init.d/rtl9617c-power enable >/dev/null 2>&1 || :
+exit 0

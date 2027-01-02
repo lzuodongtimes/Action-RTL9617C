@@ -1,0 +1,66 @@
+#!/usr/bin/env ucode
+'use strict';
+import { open, access, popen } from 'fs';
+import { cursor } from 'uci';
+
+const CTL = '/usr/libexec/rtl9617c-power-ctl';
+const CTRLS = [ 'f4325000.pcie', 'f4326000.pcie' ];
+const FXS_CHIP = '/sys/class/fxs/fxs0/chip';
+
+function read_text(path) {
+	let f = open(path, 'r');
+	if (!f)
+		return '';
+	let s = f.read('all') || '';
+	f.close();
+	return trim(s);
+}
+
+function run(cmd) {
+	let p = popen(cmd + ' 2>&1', 'r');
+	if (!p)
+		return { ok: false, output: 'failed to spawn' };
+	let out = p.read('all') || '';
+	let rc = p.close();
+	return { ok: rc === 0, output: trim(out) };
+}
+
+function get_status() {
+	let u = cursor();
+	let p0 = read_text('/sys/devices/platform/soc/f4325000.pcie/power');
+	let p1 = read_text('/sys/devices/platform/soc/f4326000.pcie/power');
+	return {
+		fxs: access(FXS_CHIP, 'r') === true,
+		wifi: (p0 == 'on' || p1 == 'on'),
+		pcie0: p0,
+		pcie1: p1,
+		saved_fxs: (u.get('rtl9617c_power', 'main', 'fxs_enabled') != '0'),
+		saved_wifi: (u.get('rtl9617c_power', 'main', 'wifi_enabled') != '0')
+	};
+}
+
+return {
+	status: {
+		call: function() {
+			return get_status();
+		}
+	},
+	set_power: {
+		args: { target: 'fxs', on: true },
+		call: function(req) {
+			let t = req.args.target;
+			let on = !!req.args.on;
+			if (t != 'fxs' && t != 'wifi')
+				return { ok: false, error: 'Invalid target: ' + t };
+			let r = run(CTL + ' ' + t + ' ' + (on ? 'on' : 'off'));
+			if (!r.ok)
+				return { ok: false, error: r.output || 'Power switch command failed' };
+			let u = cursor();
+			u.set('rtl9617c_power', 'main',
+			      t == 'fxs' ? 'fxs_enabled' : 'wifi_enabled',
+			      on ? '1' : '0');
+			u.commit('rtl9617c_power');
+			return { ok: true, status: get_status() };
+		}
+	}
+};

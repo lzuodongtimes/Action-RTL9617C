@@ -1,0 +1,19 @@
+#!/bin/sh /etc/rc.common
+# Restore persisted chip power switches after boot (runs after wpad / network).
+START=99
+
+start() {
+	. /lib/functions.sh
+	config_load rtl9617c_power
+
+	local fxs wifi
+	config_get fxs main fxs_enabled 1
+	config_get wifi main wifi_enabled 1
+
+	if [ "$fxs" = "0" ]; then
+		/usr/libexec/rtl9617c-power-ctl fxs off >/dev/null 2>&1 || :
+	fi
+	if [ "$wifi" = "0" ]; then
+		/usr/libexec/rtl9617c-power-ctl wifi off >/dev/null 2>&1 || :
+	fi
+}
