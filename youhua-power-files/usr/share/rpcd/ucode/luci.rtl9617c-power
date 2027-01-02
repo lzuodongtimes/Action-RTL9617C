@@ -6,6 +6,11 @@ import { cursor } from 'uci';
 const CTL = '/usr/libexec/rtl9617c-power-ctl';
 const CTRLS = [ 'f4325000.pcie', 'f4326000.pcie' ];
 const FXS_CHIP = '/sys/class/fxs/fxs0/chip';
+// DTS capability markers stay constant even while a chip is powered off,
+// so PT1500-H01 (no FXS/Wi-Fi) and PT1500-H10 (FXS only) show only real switches.
+const DT_FXS_STATUS = '/sys/firmware/devicetree/base/fxs/status';
+const DT_WIFI_5G = '/sys/firmware/devicetree/base/soc/pcie@f4325000/pcie@0,0/wifi@0,0/compatible';
+const DT_WIFI_2G = '/sys/firmware/devicetree/base/soc/pcie@f4326000/pcie@0,0/wifi@0,0/compatible';
 
 function read_text(path) {
 	let f = open(path, 'r');
@@ -25,11 +30,21 @@ function run(cmd) {
 	return { ok: rc === 0, output: trim(out) };
 }
 
+function has_fxs() {
+	return index(read_text(DT_FXS_STATUS), 'okay') >= 0;
+}
+
+function has_wifi() {
+	return access(DT_WIFI_5G, 'r') === true || access(DT_WIFI_2G, 'r') === true;
+}
+
 function get_status() {
 	let u = cursor();
 	let p0 = read_text('/sys/devices/platform/soc/f4325000.pcie/power');
 	let p1 = read_text('/sys/devices/platform/soc/f4326000.pcie/power');
 	return {
+		has_fxs: has_fxs(),
+		has_wifi: has_wifi(),
 		fxs: access(FXS_CHIP, 'r') === true,
 		wifi: (p0 == 'on' || p1 == 'on'),
 		pcie0: p0,
@@ -52,6 +67,8 @@ return {
 			let on = !!req.args.on;
 			if (t != 'fxs' && t != 'wifi')
 				return { ok: false, error: 'Invalid target: ' + t };
+			if ((t == 'fxs' && !has_fxs()) || (t == 'wifi' && !has_wifi()))
+				return { ok: false, error: 'Chip not present on this board: ' + t };
 			let r = run(CTL + ' ' + t + ' ' + (on ? 'on' : 'off'));
 			if (!r.ok)
 				return { ok: false, error: r.output || 'Power switch command failed' };

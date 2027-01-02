@@ -1,19 +1,22 @@
-# PT1570 系列专用构建（ImmortalWrt + offload + 电话管理页面 + 芯片电源总开关）
-# 自包含工作流，不依赖其他 workflow，Release 前缀独立，不影响原有四条线。
-# 覆盖 PT1570-H10-CT / H10-CU / R10，默认仅编 H10-CT（可手动选 all 编全系列）。
+# Youhua PT1500 / PT1570 系列专用构建（ImmortalWrt + offload + 电话管理页面 + 芯片电源总开关）
+# 自包含工作流，Release / artifact 前缀独立，不影响原有四条线。
+# 机型硬件能力按上游 DTS/DEVICE_PACKAGES 自动区分：
+#   PT1500-H10：电话(FXS) 有、无线 无；PT1500-H01：电话 无、无线 无；
+#   PT1570-H10-CT / H10-CU：电话 + 无线均有；PT1570-R10：无线有、电话无。
+# 默认仅编 PT1570-H10-CT（5.33 现用机型），手动可选 all 编全系列。
 # 额外注入：
-#   1) luci-app-rtl9617c-fxs（上游自带电话页面，默认 DEVICE_PACKAGES 未包含）
+#   1) luci-app-rtl9617c-fxs（仅带 FXS 的机型，电话页面顶部电源总开关）
 #   2) pcie-taurus.c 增加 /sys/devices/platform/soc/<pcie>/power 电源开关
-#   3) 电话页面与无线页面顶部各加入电话/无线芯片电源总开关（免重启可反复开关）
-#   4) files/ 下的 rpcd/ucode + ACL + 控制脚本 + 开机状态恢复
-# Release 前缀：rtl9617c-pt1570-power-
-name: Build PT1570 (rtl9617c, FXS UI + Chip Power)
+#   3) 无线页面顶部加入无线芯片电源总开关（仅带无线的机型）
+#   4) youhua-power-files/ 下的 rpcd/ucode + ACL + 控制脚本 + 开机状态恢复
+# Release 前缀：rtl9617c-youhua-power-
+name: Build Youhua PT1500/PT1570 (FXS UI + Chip Power)
 
 on:
   workflow_dispatch:
     inputs:
       profile:
-        description: 'PT1570 机型（all=PT1570 全系列；默认 youhua_pt1570_h10_ct_2p5g）'
+        description: 'Youhua 机型（all=PT1500/PT1570 全系列；默认 youhua_pt1570_h10_ct_2p5g）'
         required: true
         default: youhua_pt1570_h10_ct_2p5g
         type: string
@@ -46,16 +49,19 @@ env:
   PKG_SRC_ASSET: packages-src.tar.gz
   PK_URL: https://github.com/crysister/rtl9617c-packages
   PK_BRANCH: main
-  RELEASE_PREFIX: rtl9617c-pt1570-power-
+  RELEASE_PREFIX: rtl9617c-youhua-power-
   FEEDS_CONF: ''
   CONFIG_FILE: .config
-  CONFIG_DELTA: configs/rtl9617c-pt1570-power.config
+  CONFIG_DELTA: configs/rtl9617c-youhua-power.config
   DIY_P1_SH: diy-part1.sh
   DIY_P2_SH: diy-part2.sh
   DIY_P3_SH: diy-offload.sh
   REQUIRED_EXTRA: .github/required-packages-offload.txt
   SOC: rtl9617c
   PROFILE: ${{ github.event.inputs.profile || 'youhua_pt1570_h10_ct_2p5g' }}
+  FXS_PROFILES: 'youhua_pt1500_h10_2p5g youhua_pt1570_h10_ct_2p5g youhua_pt1570_h10_cu_2p5g'
+  WIFI_PROFILES: 'youhua_pt1570_h10_ct_2p5g youhua_pt1570_h10_cu_2p5g youhua_pt1570_r10_4ge'
+  ALL_PROFILES: 'youhua_pt1500_h10_2p5g youhua_pt1500_h01_2p5g youhua_pt1570_h10_ct_2p5g youhua_pt1570_h10_cu_2p5g youhua_pt1570_r10_4ge'
   UPLOAD_BIN_DIR: false
   UPLOAD_FIRMWARE: true
   UPLOAD_RELEASE: ${{ github.event.inputs.upload_release || 'true' }}
@@ -68,7 +74,7 @@ permissions:
   actions: write
 
 concurrency:
-  group: build-pt1570-power
+  group: build-youhua-power
   cancel-in-progress: false
 
 jobs:
@@ -227,7 +233,7 @@ jobs:
     - name: 环境自检
       run: |
         echo "=========================================="
-        echo "PT1570 系列（电话页面 + 芯片电源开关）构建参数"
+        echo "Youhua PT1500/PT1570 系列（电话页面 + 芯片电源开关）构建参数"
         echo "=========================================="
         echo "Source    : ${SOURCE} (${REPO_URL})"
         echo "Branch    : ${REPO_BRANCH}"
@@ -280,15 +286,20 @@ jobs:
       working-directory: /workdir/openwrt
       run: |
         set -euo pipefail
-        PT1570_ONLY="youhua_pt1570_h10_ct_2p5g youhua_pt1570_h10_cu_2p5g youhua_pt1570_r10_4ge"
         if [ "${PROFILE}" = "all" ]; then
-          echo "✅ 机型: all（PT1570 全系列: ${PT1570_ONLY}）"
+          echo "✅ 机型: all（Youhua 全系列: ${ALL_PROFILES}）"
+          echo "  带电话: ${FXS_PROFILES}"
+          echo "  带无线: ${WIFI_PROFILES}"
           exit 0
         fi
-        if ! echo "$PT1570_ONLY" | grep -qw "${PROFILE}"; then
-          echo "::error::本构建线仅支持 PT1570 系列: ${PT1570_ONLY}"
+        if ! echo "$ALL_PROFILES" | grep -qw "${PROFILE}"; then
+          echo "::error::本构建线仅支持 Youhua PT1500/PT1570 系列: ${ALL_PROFILES}"
           exit 1
         fi
+        HF=no; HW=no
+        if echo "$FXS_PROFILES" | grep -qw "${PROFILE}"; then HF=yes; fi
+        if echo "$WIFI_PROFILES" | grep -qw "${PROFILE}"; then HW=yes; fi
+        echo "✅ 机型 ${PROFILE} 硬件能力: FXS=${HF} WIFI=${HW}"
         if grep -rqE "(define Device/|DEVICE_)${PROFILE}([^A-Za-z0-9_.-]|$)" target/linux/${SOC}/; then
           echo "✅ 机型 ${PROFILE} 存在于 target/linux/${SOC}"
         else
@@ -315,9 +326,19 @@ jobs:
         # 导致 kmod/wfo.c 报 'rtl9617c_wfo_host_ops' has no member named 'account_ni_tx_ack'
         # 或 'rtl9617c_wfo_tx_info' has no member named 'port'。
         # 以 feed 子模块头为唯一真源同步到内核树，保证 rtw89 与 wfo.ko ABI 一致。
-        SRC="/workdir/packages-src/include/linux"
+        WFO_INC=""
+        for d in \
+          "/workdir/packages-src/rtl9617c-wfo/include/linux" \
+          "/workdir/packages-src/include/linux"; do
+          if [ -f "$d/rtl9617c-wfo.h" ]; then WFO_INC="$d"; break; fi
+        done
         DST="/workdir/openwrt/target/linux/taurus/files-6.18/include/linux"
-        [ -f "$SRC/rtl9617c-wfo.h" ] || { echo "::error::feed 缺少 rtl9617c-wfo.h"; exit 1; }
+        if [ -z "$WFO_INC" ]; then
+          echo "::error::feed 缺少 rtl9617c-wfo.h（已检查 rtl9617c-wfo 子模块和旧版 include 目录）"
+          find /workdir/packages-src -maxdepth 5 -name rtl9617c-wfo.h -print 2>/dev/null || true
+          exit 1
+        fi
+        SRC="$WFO_INC"
         install -Dm644 "$SRC/rtl9617c-wfo.h" "$DST/rtl9617c-wfo.h"
         if [ -f "$SRC/rtl9617c/pe/tx-ownership.h" ]; then
           install -Dm644 "$SRC/rtl9617c/pe/tx-ownership.h" "$DST/rtl9617c/pe/tx-ownership.h"
@@ -332,25 +353,25 @@ jobs:
           ./scripts/feeds install -a -f -p rtl9617c
         fi
 
-    - name: 注入 PT1570 芯片电源开关与电话页面
+    - name: 注入 Youhua 芯片电源开关与电话页面
       run: |
         set -euo pipefail
         cd "$GITHUB_WORKSPACE"
         # 内核：pcie-taurus.c 新增 /sys/devices/platform/soc/<pcie>/power（时钟+PERST+reset+PHY）
         patch -p1 --forward -d "$GITHUB_WORKSPACE/openwrt" \
-          < "$GITHUB_WORKSPACE/patches/pt1570-power/pcie-taurus-power.patch"
+          < "$GITHUB_WORKSPACE/patches/youhua-power/pcie-taurus-power.patch"
         grep -q 'dev_attr_power' openwrt/target/linux/rtl9617c/files-6.18/drivers/pci/controller/dwc/pcie-taurus.c
         # LuCI：电话页面 + 无线页面顶部注入电源总开关条
-        python3 scripts/pt1570-power-inject.py openwrt
+        python3 scripts/youhua-power-inject.py openwrt
         grep -q 'rtl9617c-power-bar' openwrt/feeds/rtl9617c/rtl9617c-fxs/luci-app-rtl9617c-fxs/htdocs/luci-static/resources/view/rtl9617c-fxs/dashboard.js
         grep -q 'rtl9617c-power-bar' openwrt/feeds/luci/modules/luci-mod-network/htdocs/luci-static/resources/view/network/wireless.js
         ! grep -q '/sys/class/fxs/fxs0/chip' openwrt/feeds/rtl9617c/rtl9617c-fxs/luci-app-rtl9617c-fxs/root/usr/share/luci/menu.d/luci-app-rtl9617c-fxs.json
         # rootfs：rpcd/ucode + ACL + 控制脚本 + 开机恢复
-        test -f files/usr/libexec/rtl9617c-power-ctl
-        test -f files/usr/share/rpcd/ucode/luci.rtl9617c-power
-        test -f files/usr/share/rpcd/acl.d/luci-app-rtl9617c-power.json
-        test -f files/etc/init.d/rtl9617c-power
-        echo "✅ PT1570 电源开关与电话页面已注入"
+        test -f youhua-power-files/usr/libexec/rtl9617c-power-ctl
+        test -f youhua-power-files/usr/share/rpcd/ucode/luci.rtl9617c-power
+        test -f youhua-power-files/usr/share/rpcd/acl.d/luci-app-rtl9617c-power.json
+        test -f youhua-power-files/etc/init.d/rtl9617c-power
+        echo "✅ Youhua 电源开关与电话页面已注入"
 
     - name: Load custom configuration
       run: |
@@ -378,7 +399,16 @@ jobs:
         }
         merge_cfg configs/release.config
         merge_cfg "${CONFIG_DELTA}"
+        # 电话页面按机型硬件能力下发：all 模式改用逐机型 DEVICE_PACKAGES，
+        # 非 FXS 机型（PT1500-H01 / PT1570-R10）不装电话页面与 FXS 驱动。
+        if [ "${PROFILE}" = "all" ] || ! echo "${FXS_PROFILES}" | grep -qw "${PROFILE}"; then
+          sed -i '/^CONFIG_PACKAGE_luci-app-rtl9617c-fxs=y$/d' openwrt/.config
+          echo "ℹ️ 本轮不全局启用 luci-app-rtl9617c-fxs"
+        fi
         [ -e files ] && mv files openwrt/files
+        mkdir -p openwrt/files
+        cp -a youhua-power-files/. openwrt/files/
+        echo "✅ 已注入本构建线专用 rootfs（youhua-power-files/）"
         chmod +x "$DIY_P2_SH"
         cd openwrt
         "$GITHUB_WORKSPACE/$DIY_P2_SH"
@@ -402,6 +432,9 @@ jobs:
             echo "CONFIG_TARGET_ALL_PROFILES=y"
             echo "CONFIG_TARGET_MULTI_PROFILE=y"
             echo "CONFIG_TARGET_PER_DEVICE_ROOTFS=y"
+            for p in ${FXS_PROFILES}; do
+              echo "CONFIG_TARGET_DEVICE_PACKAGES_rtl9617c_generic_DEVICE_${p}=\"luci-app-rtl9617c-fxs\""
+            done
           else
             echo "CONFIG_TARGET_ALL_PROFILES=n"
             echo "CONFIG_TARGET_MULTI_PROFILE=y"
@@ -503,22 +536,35 @@ jobs:
         [ -n "$BAD" ] && exit 1
         echo "✅ 关键包校验通过:$OK"
 
-    - name: 校验 PT1570 电话页面电源包
+    - name: 校验 Youhua 机型电源包
       run: |
         cd openwrt
-        # H10-CT / H10-CU 带 Le9641，必须有电话管理页面；R10 无 FXS 会自动剔除
-        if grep -qE '^CONFIG_TARGET_DEVICE_rtl9617c_generic_DEVICE_youhua_pt1570_h10_(ct|cu)_2p5g=y' .config; then
-          grep -q '^CONFIG_PACKAGE_luci-app-rtl9617c-fxs=y' .config || {
-            echo "::error::luci-app-rtl9617c-fxs 未生效（检查 rtl9617c feed 子模块是否检出）"
+        CHECK_FXS=""; CHECK_WIFI=""
+        if [ "${PROFILE}" = "all" ]; then
+          CHECK_FXS="${FXS_PROFILES}"; CHECK_WIFI="${WIFI_PROFILES}"
+        else
+          if echo "${FXS_PROFILES}" | grep -qw "${PROFILE}"; then CHECK_FXS="${PROFILE}"; fi
+          if echo "${WIFI_PROFILES}" | grep -qw "${PROFILE}"; then CHECK_WIFI="${PROFILE}"; fi
+        fi
+        for p in ${CHECK_FXS}; do
+          if grep -q '^CONFIG_PACKAGE_luci-app-rtl9617c-fxs=y' .config || \
+             grep -qE "^CONFIG_TARGET_DEVICE_PACKAGES_rtl9617c_generic_DEVICE_${p}=.*luci-app-rtl9617c-fxs" .config; then
+            echo "✅ ${p} 电话页面已启用: luci-app-rtl9617c-fxs"
+          else
+            echo "::error::${p} 缺少 luci-app-rtl9617c-fxs（检查 rtl9617c feed 子模块是否检出）"
+            exit 1
+          fi
+        done
+        [ -n "${CHECK_FXS}" ] || echo "ℹ️ 本轮无 FXS 机型，跳过电话页面校验"
+        if [ -n "${CHECK_WIFI}" ]; then
+          grep -q 'kmod-rtw89-8852ce' target/linux/taurus/image/Makefile || {
+            echo "::error::上游 DEVICE_PACKAGES 缺少 rtw89 无线驱动"
             exit 1
           }
-          echo "✅ 电话页面已启用: luci-app-rtl9617c-fxs"
+          echo "✅ 无线芯片驱动已在 DEVICE_PACKAGES 中声明 (${CHECK_WIFI})"
+        else
+          echo "ℹ️ 本轮机型无无线芯片（PT1500），跳过 rtw89 校验"
         fi
-        grep -q '^CONFIG_PACKAGE_kmod-rtw89-8852ce=y' .config || {
-          echo "::error::无线芯片驱动未启用"
-          exit 1
-        }
-        echo "✅ 无线芯片驱动已启用"
 
     - name: 计算工具链指纹
       id: tc
@@ -663,7 +709,7 @@ jobs:
       uses: actions/upload-artifact@v4
       if: steps.organize.outputs.status == 'success' && !cancelled()
       with:
-        name: PT1570-Power${{ env.DEVICE_NAME }}${{ env.FILE_DATE }}
+        name: YouhuaPower${{ env.DEVICE_NAME }}${{ env.FILE_DATE }}
         path: ${{ env.FIRMWARE }}
 
     - name: Generate release tag
@@ -677,7 +723,7 @@ jobs:
         TAG="${RELEASE_PREFIX}$(date +"%Y.%m.%d")-${UPSTREAM_SHORT}-r${GITHUB_RUN_NUMBER}"
         echo "release_tag=$TAG" >> "$GITHUB_OUTPUT"
         {
-          echo "RTL9617C PT1570 ${PROFILE}（ImmortalWrt + 电话页面 + 芯片电源开关）"
+          echo "RTL9617C Youhua PT1500/PT1570 ${PROFILE}（ImmortalWrt + 电话页面 + 芯片电源开关）"
           echo ""
           echo "- 源码快照: ${SOURCE}@${REPO_BRANCH} (\`${UPSTREAM_SHA}\`)"
           echo "- SoC: \`${SOC}\`"

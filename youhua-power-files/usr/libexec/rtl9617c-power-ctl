@@ -1,5 +1,5 @@
 #!/bin/sh
-# RTL9617C PT1570 hardware chip power switch.
+# RTL9617C Youhua PT1500/PT1570 hardware chip power switch.
 # Usage: rtl9617c-power-ctl <fxs|wifi|status> [on|off]
 #
 # Wi-Fi off: stop wpad -> unload rtw89 chip modules -> remove PCI endpoints ->

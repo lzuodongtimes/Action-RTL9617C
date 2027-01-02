@@ -1,7 +1,11 @@
 #!/usr/bin/env python3
-"""Inject the PT1570 hardware chip power switch bar into LuCI views.
+"""Inject the Youhua PT1500/PT1570 hardware chip power switch bar into LuCI views.
 
 Idempotent: skips when the marker 'rtl9617c-power-bar' is already present.
+Switches are shown only for chips actually present on the running board
+(DTS capability flags returned by luci.rtl9617c-power.status):
+  PT1500-H10 / PT1570-H10-CT / H10-CU: FXS + Wi-Fi
+  PT1500-H01: none; PT1570-R10: Wi-Fi only.
 Run from the OpenWrt build root after ./scripts/feeds install -a.
 """
 import sys
@@ -33,7 +37,7 @@ POWER_BAR = """
 			E('div', { 'style': 'font-size:12px;opacity:.75;margin-bottom:8px' },
 			  _('Power off stops chip clocks, SerDes PHY and resets. Re-enable here at any time without reboot.'))
 		]);
-		var powerRefresh = {};
+		var powerApply = {};
 		['fxs', 'wifi'].forEach(function(target) {
 			var label = (target === 'fxs')
 				? _('Telephony chip (Le9641 SLIC)')
@@ -42,18 +46,13 @@ POWER_BAR = """
 				'style': 'font-size:12px;padding:2px 8px;border-radius:4px;background:var(--bg-color,#eee)'
 			}, '-');
 			var btn = E('button', { 'class': 'btn cbi-button', 'type': 'button' }, '-');
-			function applyPower(on) {
+			powerApply[target] = function(on) {
 				btn.dataset.on = on ? '1' : '0';
 				btn.textContent = on ? _('Power Off') : _('Power On');
 				btn.className = 'btn ' + (on ? 'cbi-button-negative' : 'cbi-button-action');
 				stateEl.textContent = on ? _('Powered') : _('Powered Off');
 				stateEl.style.color = on ? '' : '#c22';
-			}
-			function refreshPower() {
-				return callPowerStatus().then(function(s) {
-					applyPower(!!(s && s[target]));
-				}).catch(function() {});
-			}
+			};
 			btn.addEventListener('click', function(ev) {
 				ev.preventDefault();
 				var want = (btn.dataset.on !== '1');
@@ -62,20 +61,35 @@ POWER_BAR = """
 				callPowerSet(target, want).then(function(r) {
 					if (!r || !r.ok)
 						throw new Error((r && r.error) || 'power switch failed');
-					return refreshPower();
+					return powerRefresh();
 				}).catch(function(e) {
 					ui.addNotification(null, E('p', _('Power switch failed: ') + e.message), 'error');
-					return refreshPower();
+					return powerRefresh();
 				}).finally(function() {
 					btn.disabled = false;
 				});
 			});
-			powerRefresh[target] = refreshPower;
 			powerBar.appendChild(E('div', {
+				'data-power-target': target,
 				'style': 'display:flex;align-items:center;gap:10px;flex-wrap:wrap;margin-top:6px'
 			}, [ E('span', { 'style': 'min-width:230px' }, label), stateEl, btn ]));
 		});
-		Promise.all([ powerRefresh.fxs(), powerRefresh.wifi() ]);
+		function powerRefresh() {
+			return callPowerStatus().then(function(s) {
+				var has = {
+					fxs: !!(s && s.has_fxs),
+					wifi: !!(s && s.has_wifi)
+				};
+				powerBar.style.display = (has.fxs || has.wifi) ? '' : 'none';
+				powerBar.querySelectorAll('[data-power-target]').forEach(function(row) {
+					var t = row.getAttribute('data-power-target');
+					row.style.display = has[t] ? '' : 'none';
+					if (has[t])
+						powerApply[t](!!(s && s[t]));
+				});
+			}).catch(function() {});
+		}
+		powerRefresh();
 """
 
 def replace_once(text, old, new, label):
