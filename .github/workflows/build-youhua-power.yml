@@ -560,7 +560,7 @@ jobs:
         done
         [ -n "${CHECK_FXS}" ] || echo "ℹ️ 本轮无 FXS 机型，跳过电话页面校验"
         if [ -n "${CHECK_WIFI}" ]; then
-          grep -q 'kmod-rtw89-8852ce' target/linux/taurus/image/Makefile || {
+          grep -q 'kmod-rtw89-8852ce' "target/linux/${SOC}/image/Makefile" || {
             echo "::error::上游 DEVICE_PACKAGES 缺少 rtw89 无线驱动"
             exit 1
           }
