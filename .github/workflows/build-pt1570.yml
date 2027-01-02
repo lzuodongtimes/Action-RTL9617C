@@ -269,6 +269,13 @@ jobs:
         echo "快照提交: $(git rev-parse HEAD)"
         git log -1 --pretty=format:'  日期: %ci%n  标题: %s%n'
 
+    - name: Load custom feeds
+      run: |
+        [ -n "$FEEDS_CONF" ] && [ -e "$FEEDS_CONF" ] && mv "$FEEDS_CONF" openwrt/feeds.conf.default
+        chmod +x "$DIY_P1_SH"
+        cd openwrt
+        "$GITHUB_WORKSPACE/$DIY_P1_SH"
+
     - name: 校验机型
       working-directory: /workdir/openwrt
       run: |
@@ -282,20 +289,13 @@ jobs:
           echo "::error::本构建线仅支持 PT1570 系列: ${PT1570_ONLY}"
           exit 1
         fi
-        if grep -rqE "DEVICE_${PROFILE}([^A-Za-z0-9_.-]|$)" target/linux/${SOC}/; then
+        if grep -rqE "(define Device/|DEVICE_)${PROFILE}([^A-Za-z0-9_.-]|$)" target/linux/${SOC}/; then
           echo "✅ 机型 ${PROFILE} 存在于 target/linux/${SOC}"
         else
           echo "::error::机型 ${PROFILE} 不在 target/linux/${SOC}，可选："
-          grep -rhoE "DEVICE_[A-Za-z0-9_.-]+" target/linux/${SOC}/ | sed 's/^DEVICE_//' | sort -u | sed 's/^/::error::  /'
+                    grep -rhoE "define Device/[A-Za-z0-9_.-]+" target/linux/${SOC}/ | sed 's/^define Device\///' | sort -u | sed 's/^/::error::  /' 
           exit 1
         fi
-
-    - name: Load custom feeds
-      run: |
-        [ -n "$FEEDS_CONF" ] && [ -e "$FEEDS_CONF" ] && mv "$FEEDS_CONF" openwrt/feeds.conf.default
-        chmod +x "$DIY_P1_SH"
-        cd openwrt
-        "$GITHUB_WORKSPACE/$DIY_P1_SH"
 
     - name: Update feeds
       run: |
