@@ -3,7 +3,7 @@
 # 机型硬件能力按上游 DTS/DEVICE_PACKAGES 自动区分：
 #   PT1500-H10：电话(FXS) 有、无线 无；PT1500-H01：电话 无、无线 无；
 #   PT1570-H10-CT / H10-CU：电话 + 无线均有；PT1570-R10：无线有、电话无。
-# 默认仅编 PT1570-H10-CT（5.33 现用机型），手动可选 all 编全系列。
+# 与其他四条线一致：定时探测默认编 all（全系列），手动可选单机型。
 # 额外注入：
 #   1) luci-app-rtl9617c-fxs（仅带 FXS 的机型，电话页面顶部电源总开关）
 #   2) pcie-taurus.c 增加 /sys/devices/platform/soc/<pcie>/power 电源开关
@@ -16,9 +16,9 @@ on:
   workflow_dispatch:
     inputs:
       profile:
-        description: 'Youhua 机型（all=PT1500/PT1570 全系列；默认 youhua_pt1570_h10_ct_2p5g）'
+        description: 'Youhua 机型（all=PT1500/PT1570 全系列；也可填单机型 DEVICE 名）'
         required: true
-        default: youhua_pt1570_h10_ct_2p5g
+        default: all
         type: string
       upload_release:
         description: '发布到 Release'
@@ -36,8 +36,9 @@ on:
         options:
           - 'true'
           - 'false'
+  # 与其余四条线（10/25/40/55）错峰，每 6h 探测上游
   schedule:
-    - cron: '10 */6 * * *'
+    - cron: '5 */6 * * *'
 
 env:
   BUILD_ROOT: /workdir
@@ -58,7 +59,7 @@ env:
   DIY_P3_SH: diy-offload.sh
   REQUIRED_EXTRA: .github/required-packages-offload.txt
   SOC: rtl9617c
-  PROFILE: ${{ github.event.inputs.profile || 'youhua_pt1570_h10_ct_2p5g' }}
+  PROFILE: ${{ github.event.inputs.profile || 'all' }}
   FXS_PROFILES: 'youhua_pt1500_h10_2p5g youhua_pt1570_h10_ct_2p5g youhua_pt1570_h10_cu_2p5g'
   WIFI_PROFILES: 'youhua_pt1570_h10_ct_2p5g youhua_pt1570_h10_cu_2p5g youhua_pt1570_r10_4ge'
   ALL_PROFILES: 'youhua_pt1500_h10_2p5g youhua_pt1500_h01_2p5g youhua_pt1570_h10_ct_2p5g youhua_pt1570_h10_cu_2p5g youhua_pt1570_r10_4ge'
@@ -241,7 +242,7 @@ jobs:
         echo "Event     : ${GITHUB_EVENT_NAME}"
         echo "SoC       : ${SOC}"
         echo "Profile   : ${PROFILE}"
-        echo "Config    : configs/${SOC}.config + ${CONFIG_DELTA:-无}"
+        echo "Config    : configs/${SOC}.config + configs/rtl9617c-offload.config + ${CONFIG_DELTA:-无}"
         echo "DIY       : ${DIY_P1_SH} / ${DIY_P2_SH} / ${DIY_P3_SH:-无}"
         echo "Runner    : $(lsb_release -ds 2>/dev/null || echo unknown)"
         echo "=========================================="
@@ -398,6 +399,8 @@ jobs:
           done < "$f"
         }
         merge_cfg configs/release.config
+        # 与两条 offload 线一致：叠加桥接/路由硬件卸载 + FullCone + L2TP/PPTP 增量
+        merge_cfg configs/rtl9617c-offload.config
         merge_cfg "${CONFIG_DELTA}"
         # 电话页面按机型硬件能力下发：all 模式改用逐机型 DEVICE_PACKAGES，
         # 非 FXS 机型（PT1500-H01 / PT1570-R10）不装电话页面与 FXS 驱动。
@@ -728,7 +731,7 @@ jobs:
           echo "- 源码快照: ${SOURCE}@${REPO_BRANCH} (\`${UPSTREAM_SHA}\`)"
           echo "- SoC: \`${SOC}\`"
           echo "- 机型: \`${PROFILE}\`"
-          echo "- 增量配置: \`${CONFIG_DELTA:-无}\`"
+          echo "- 增量配置: \`configs/rtl9617c-offload.config\` + \`${CONFIG_DELTA:-无}\`"
           echo "- 构建: $(date +'%Y-%m-%d %H:%M:%S %Z')"
           echo ""
           echo "upstream_sha: ${UPSTREAM_FULL}"
